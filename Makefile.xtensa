@@ -17,15 +17,15 @@ CXX = xt-clang++
 XT_FLAGS = --xtensa-system=$(XTENSA_SYSTEM) --xtensa-core=$(XTENSA_CORE)
 
 # Compiler flags
-CFLAGS = -c -g -O3 -LNO:simd -mcoproc -std=c11 -save-temps=obj -stdlib=libc++ \
+CFLAGS = -c -g -O3 -fno-unsafe-math-optimizations -LNO:simd -mcoproc -std=c11 -save-temps=obj -stdlib=libc++ \
          -mtext-section-literals -mlongcalls -ffunction-sections -Werror \
-         -DGGML_USE_CPU -DNDEBUG -DOPT_ISSUE_CHANGES\
-         -DBARE_METAL_TEST -DM_PI=3.14159265358979323846 $(XT_FLAGS)
+         -DGGML_USE_CPU -DNDEBUG -DOPT_ISSUE_CHANGES -D__XTENSA__ \
+         -DBARE_METAL_TEST -DM_PI=3.14159265358979323846 -DHIFI_REPACK -DHIFI_ENABLE_REPACK $(XT_FLAGS)
 
-CXXFLAGS = -c -g -O3 -LNO:simd -mcoproc -std=c++17 -save-temps=obj -stdlib=libc++ \
+CXXFLAGS = -c -g -O3 -fno-unsafe-math-optimizations -LNO:simd -mcoproc -std=c++17 -save-temps=obj -stdlib=libc++ \
            -mtext-section-literals -mlongcalls -ffunction-sections -Werror \
-           -DGGML_USE_CPU -DNDEBUG -DOPT_ISSUE_CHANGES\
-           -DBARE_METAL_TEST -DM_PI=3.14159265358979323846 $(XT_FLAGS)
+           -DGGML_USE_CPU -DNDEBUG -DOPT_ISSUE_CHANGES -D__XTENSA__ \
+           -DBARE_METAL_TEST -DM_PI=3.14159265358979323846 -DHIFI_REPACK -DHIFI_ENABLE_REPACK $(XT_FLAGS)
 
 # Include paths
 INCLUDES = -I. -Iggml/include -Iggml/src -Iggml/src/ggml-cpu -Iinclude -Isrc
@@ -47,6 +47,8 @@ C_SRCS = ggml/src/ggml.c \
 CXX_SRCS = ggml/src/ggml-threading.cpp \
            ggml/src/ggml-backend.cpp \
            ggml/src/ggml-backend-reg.cpp \
+           ggml/src/ggml-cpu/ggml-cpu-traits.cpp \
+           ggml/src/ggml-cpu/hifi/hifi.cpp \
            ggml/src/ggml-cpu/ggml-cpu_cpp.cpp \
            src/llama.cpp \
            src/llama-vocab.cpp \
@@ -67,6 +69,7 @@ SIMPLE_CXXFLAGS = -c -g $(SIMPLE_OPT) -mcoproc -std=c++17 -save-temps=obj -stdli
                   -mtext-section-literals -mlongcalls -ffunction-sections -Werror \
                   -DGGML_USE_CPU -DNDEBUG \
                   -DBARE_METAL_TEST -DM_PI=3.14159265358979323846 \
+                  -DHIFI_ENABLE_REPACK \
                   $(XT_FLAGS)
 
 # Targets
@@ -94,3 +97,74 @@ clean:
 	rm -rf $(BUILD_DIR)
 
 .PHONY: all clean
+
+# ══════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+#  Build variants  (hifi5s / hifiiq)
+#
+#    make -f Makefile.xtensa                    builds into bin/ with NONE of the variant macros (portable C)
+#    make -f Makefile.xtensa hifi5s             -DHIFI5S_OPT                                -> bld_hifi5s/xa_simple_llama_test
+#    make -f Makefile.xtensa hifiiq             -DHIFIIQ_OPT -DWEIGHT_INTR_HIFIIQ           -> bld_hifiiq/xa_simple_llama_test
+#    make -f Makefile.xtensa help
+#
+#  Other makefiles:
+#    Makefile.xtensa_ref   the reference build (none of the variant macros)   -> bld_ref/xa_simple_llama_test
+#    Makefile.xtensa_ppl   the simple_ppl (perplexity) program, plain/hifi5s/hifiiq/ref -> xa_simple_ppl_test
+#
+#  Toolchain and core are NOT set or checked here: put the Xtensa tools on PATH and export XTENSA_SYSTEM and
+#  XTENSA_CORE yourself, for the core you want to build for, before running make.  The variant targets use whatever
+#  is set in the environment, exactly like plain make.  (hifi5s needs a HiFi5S core, hifiiq a HiFi iQ core; if the
+#  core does not have the instructions a variant uses, the compile fails.)
+#
+#  The macros are passed with -D and nothing else defines or undefines them (include/xtensa_hifi.h does not), so every
+#  file sees exactly the macros of the variant being built.  No source file is modified.
+#  bld_<variant>/.flags_stamp records variant + XTENSA_CORE + XTENSA_SYSTEM + flags: change any of them and that
+#  variant rebuilds.  Header dependencies are tracked with -MMD, so an unchanged tree rebuilds nothing.
+# ══════════════════════════════════════════════════════════════════════════════════════════════════════════════════
+
+VARIANTS = hifi5s hifiiq
+MK       = $(firstword $(MAKEFILE_LIST))
+
+DEFS_hifi5s = -DHIFI5S_OPT
+DEFS_hifiiq = -DHIFIIQ_OPT -DWEIGHT_INTR_HIFIIQ
+
+ifeq ($(VARIANT),)
+# ---- top level: re-invoke this makefile once per variant -----------------------------------------------------------------
+.PHONY: $(VARIANTS) help
+
+$(VARIANTS):
+	$(MAKE) -f $(MK) VARIANT=$@ BUILD_DIR=bld_$@ all
+
+help:
+	@sed -n '/^#  Build variants/,/^# ═══/p' $(MK) | sed 's/^# \{0,2\}//'
+
+else
+# ---- one variant -------------------------------------------------------------------------------------------------------
+ifeq ($(filter $(VARIANT),$(VARIANTS)),)
+$(error Unknown VARIANT '$(VARIANT)' (use: $(VARIANTS)))
+endif
+
+# macros + header dependencies for every compile
+DEPFLAGS         = -MMD -MP
+CFLAGS          += $(DEFS_$(VARIANT)) $(DEPFLAGS)
+CXXFLAGS        += $(DEFS_$(VARIANT)) $(DEPFLAGS)
+SIMPLE_CXXFLAGS += $(DEFS_$(VARIANT)) $(DEPFLAGS)
+
+# Rebuild this variant when its variant/core/flags change.  Written at parse time and only when the content differs,
+# so an unchanged tree keeps its timestamps; never written during a dry run (-n/-q), which must not modify anything.
+STAMP         = $(BUILD_DIR)/.flags_stamp
+STAMP_CONTENT = VARIANT=$(VARIANT) CORE=$(XTENSA_CORE) SYSTEM=$(XTENSA_SYSTEM) :: $(CFLAGS) :: $(CXXFLAGS) :: $(SIMPLE_CXXFLAGS) :: $(LDFLAGS)
+ifeq ($(filter clean help,$(MAKECMDGOALS))$(findstring n,$(firstword $(MAKEFLAGS)))$(findstring q,$(firstword $(MAKEFLAGS))),)
+  ifneq ($(file <$(STAMP)),$(STAMP_CONTENT))
+    $(info [$(VARIANT)] variant/core/flags changed or first build: rebuilding objects)
+    $(shell mkdir -p $(BUILD_DIR))
+    $(file >$(STAMP),$(STAMP_CONTENT))
+  endif
+endif
+
+# Empty rule for the stamp: it is written above (at parse time), but make must still know the target exists,
+# e.g. in a dry run, where nothing is written.
+$(STAMP): ;
+$(OBJS) $(BUILD_DIR)/examples/simple/simple.o: $(STAMP)
+
+-include $(shell find $(BUILD_DIR) -name '*.d' 2>/dev/null)
+endif
