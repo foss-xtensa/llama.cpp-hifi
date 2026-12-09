@@ -9,6 +9,9 @@
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "ggml-impl.h"
+#if defined(HIFI5S_OPT) || defined(HIFIIQ_OPT)
+#include "ggml-cpu/hifi/hifi.h"
+#endif
 
 // TODO: replace with ggml API call
 #define QK_K 256
@@ -5176,8 +5179,83 @@ struct llama_model_loader {
                     auto & mmap_used = mmaps_used[weight->idx];
                     mmap_used.first  = std::min(mmap_used.first,  weight->offs);
                     mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+#ifdef HIFI5S_OPT			
+                } else {
+                    /* Tensor is pre-allocated in a non-host extra buffer (e.g. the
+                     * HIFI5S Q8_0 repack buffer).  The mmap path cannot point
+                     * tensor->data at the mmap address — the extra buffer has its
+                     * own layout.  Copy the raw mmap data via set_tensor so the
+                     * buffer type's set_tensor hook can transform it (repack).
+                     * Do NOT update mmaps_used — after repack the mmap pages for
+                     * these tensors are dead and should be freed by unmap_fragment.
+                     * Matches AMX behaviour in vanilla llama.cpp. */
+                    ggml_backend_tensor_set(cur, data, 0, n_size);
+#endif
                 }
             }
+            else {
+                /* Non-mmap path: read weight tensor-by-tensor from file.
+                 * For host buffers: read directly into pre-allocated SRAM.
+                 * For HIFI5S / other non-host buffers: read into temp read_buf
+                 * then call set_tensor so buffer_set_tensor can repack in-place.
+                 *
+                 * This avoids loading the full model into SRAM upfront — only one
+                 * tensor at a time in read_buf, so peak SRAM = hifi + host tensors
+                 * (1x model size total, no double copy). Works on bare metal too. */
+                const auto & file = files.at(weight->idx);
+                if (ggml_backend_buffer_is_host(cur->buffer)) {
+                    file->seek(weight->offs, SEEK_SET);
+                    file->read_raw(cur->data, n_size);
+#ifndef BARE_METAL_TEST
+                    if (check_tensors) {
+                        validation_result.emplace_back(std::async(std::launch::async, [cur, n_size] {
+                            return std::make_pair(cur, ggml_validate_row_data(cur->type, cur->data, n_size));
+                        }));
+                    }
+#endif
+#ifndef BARE_METAL_TEST
+                } else if (upload_backend) {
+                    file->seek(weight->offs, SEEK_SET);
+                    size_t bytes_read = 0;
+                    while (bytes_read < n_size) {
+                        size_t read_iteration = std::min<size_t>(buffer_size, n_size - bytes_read);
+                        ggml_backend_event_synchronize(events[buffer_idx]);
+                        file->read_raw(host_ptrs[buffer_idx], read_iteration);
+                        ggml_backend_tensor_set_async(upload_backend, cur, host_ptrs[buffer_idx], bytes_read, read_iteration);
+                        ggml_backend_event_record(events[buffer_idx], upload_backend);
+                        bytes_read += read_iteration;
+                        ++buffer_idx;
+                        buffer_idx %= n_buffers;
+                    }
+#endif
+                } else {
+                    /* HIFI5S tensors (and any other non-host buffer):
+                     * read raw Q8_0 into temp buf -> set_tensor -> hifi_repack_into.
+                     * read_buf is reused each tensor -- never more than 1 tensor in flight. */
+                    read_buf.resize(n_size);
+                    file->seek(weight->offs, SEEK_SET);
+                    file->read_raw(read_buf.data(), n_size);
+                    ggml_backend_tensor_set(cur, read_buf.data(), 0, n_size);
+#ifndef BARE_METAL_TEST
+                    if (check_tensors && !ggml_validate_row_data(cur->type, read_buf.data(), n_size)) {
+                        throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
+                    }
+#endif
+                }
+            }
+
+#if defined(HIFI5S_OPT) || defined(HIFIIQ_OPT)
+            /* All Q8_0 blk.* tensors the HIFI5S buffer type accepts must reach
+             * its set_tensor() (extra is set there). If the buffer type refuses
+             * the tensor (too large, wrong shape), the mmap fallback runs and
+             * extra stays NULL by design — that's not a bug. */
+            if (cur->data != nullptr && cur->extra == nullptr &&
+                    ggml_is_contiguous(cur) && hifi_should_repack(cur)) {
+                GGML_ABORT("HIFI buffer type missed Q8_0 tensor '%s' — "
+                           "extra==NULL; check buffer type registration",
+                           ggml_get_name(cur));
+            }
+#endif
 
             size_done += n_size;
         }

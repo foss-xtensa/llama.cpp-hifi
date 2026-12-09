@@ -1,35 +1,36 @@
-# llama.cpp — Xtensa HiFi5s Bare-Metal Port
+# llama.cpp — Xtensa HiFi 5s / HiFi iQ Bare-Metal Port
 
 ![llama](https://user-images.githubusercontent.com/1991296/230134379-7181e485-c521-4d23-a0d6-f7b3b61ba524.png)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
-Bare-metal port of [llama.cpp](https://github.com/ggerganov/llama.cpp) (commit: `3d98b4`) enabling LLM inference directly on the **Cadence Xtensa HiFi5s DSP** — without an OS, using the Xtensa ISS for development and cycle-accurate profiling.
+Bare-metal port of [llama.cpp](https://github.com/ggerganov/llama.cpp) (commit: `3d98b4`) enabling LLM inference directly on the **Cadence Xtensa HiFi 5s and HiFi iQ DSPs** — without an OS, using the Xtensa ISS for development and cycle-accurate profiling.
 
 ----
 
 ## Description
 
-This port brings `llama.cpp` to embedded DSP targets. It provides a standalone bare-metal build for the Cadence Xtensa HiFi5s DSP with:
+This port brings `llama.cpp` to embedded DSP targets. It provides a standalone bare-metal build for the Cadence Xtensa HiFi 5s and HiFi iQ DSPs with:
 
 - Plain C/C++ — no OS or standard runtime required.
 - Cross-compilation via Xtensa CMake toolchain (`xt-clang`/`xt-clang++`).
-- Supports running a modified `simple.cpp` application, adapted to compile on HiFi5s, with inclusion for support of chat template detection and application from GGUF model metadata.
-- Cycle-accurate per-token DSP profiling — TTFT, TG avg, TG max, last token.
+- Supports running a modified `simple.cpp` application, adapted to compile on HiFi 5s or HiFi iQ, with inclusion for support of chat template detection and application from GGUF model metadata.
+- Cycle-accurate per-token DSP profiling — TTFT, prefill cycles/token, avg decode cycles/token, decode tokens/sec.
 
 ----
 
 ## Toolchain Requirements
 
-**HiFi5s 2 GB System Memory** (required for models up to 1.5 GB):
-- Tools : RJ.5
+**HiFi 5s or HiFi iQ, with 2 GB System Memory** (required for models up to 1.5 GB):
+- Tools : RJ.6, with a HiFi 5s core for the `hifi5s` variant and a HiFi iQ core for the `hifiiq` variant
 
-Set the following environment variables before running any build or cmake command:
+Set the following environment variables before running any build or cmake command, for the core you are building for
+(use a different core name and `XTENSA_SYSTEM` for HiFi 5s and for HiFi iQ):
 
 ```bash
 export XTENSA_CORE=<your_core_name>
 export XTENSA_TOOLCHAIN=/path/to/XtDevTools/install/tools
-export TOOLCHAIN_VER=RJ-2025.5-linux
+export TOOLCHAIN_VER=RJ-2026.6-linux
 export XTENSA_SYSTEM=$XTENSA_TOOLCHAIN/$TOOLCHAIN_VER/XtensaTools/config
 export PATH=$XTENSA_TOOLCHAIN/$TOOLCHAIN_VER/XtensaTools/bin:$PATH
 ```
@@ -37,34 +38,49 @@ export PATH=$XTENSA_TOOLCHAIN/$TOOLCHAIN_VER/XtensaTools/bin:$PATH
 
 ## Build
 
-### Download Release
+### CMake — Xtensa HiFi 5s and HiFi iQ (`llama-simple` target)
+
+`HIFI_VARIANT` selects the kernel set. Build each variant for its own core: the HiFi 5s kernels need a HiFi 5S core and the
+HiFi iQ kernels need a HiFi iQ core, so set `XTENSA_SYSTEM` / `XTENSA_CORE` for that core first (see Toolchain Requirements).
+
+**HiFi5s**
 
 ```bash
-git clone https://github.com/foss-xtensa/llama.cpp-hifi.git
-cd llama.cpp-hifi
-git checkout llama-cpp-hifi-rel
-```
-
-### CMake — Xtensa HiFi5s
-
-```bash
-# Always remove stale cache before reconfiguring
-rm -rf build_xtensa
+# XTENSA_CORE / XTENSA_SYSTEM must point at a HiFi 5s core
+rm -rf build_xtensa_hifi5s            # always remove a stale cache before reconfiguring
 
 cmake -DCMAKE_TOOLCHAIN_FILE=cmake/xtensa-hifi5s-toolchain.cmake \
+      -DHIFI_VARIANT=hifi5s \
       -DCMAKE_BUILD_TYPE=Release \
       -DBARE_METAL_TEST=ON \
       -DLLAMA_BUILD_TESTS=OFF \
-      -B build_xtensa
-cmake --build build_xtensa --target llama-simple -j
-# Output: build_xtensa/bin/llama-simple
+      -B build_xtensa_hifi5s
+cmake --build build_xtensa_hifi5s --target llama-simple -j
+# Output: build_xtensa_hifi5s/bin/llama-simple
 ```
 
-### Makefile — Xtensa HiFi5s
+**HiFi iQ**
 
 ```bash
-make -f Makefile.xtensa BUILD_DIR=bin_xtensa
-# Output: bin_xtensa/xa_simple_llama_test
+# XTENSA_CORE / XTENSA_SYSTEM must point at a HiFi iQ core
+rm -rf build_xtensa_hifiiq
+
+cmake -DCMAKE_TOOLCHAIN_FILE=cmake/xtensa-hifi5s-toolchain.cmake \
+      -DHIFI_VARIANT=hifiiq \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DBARE_METAL_TEST=ON \
+      -DLLAMA_BUILD_TESTS=OFF \
+      -B build_xtensa_hifiiq
+cmake --build build_xtensa_hifiiq --target llama-simple -j
+# Output: build_xtensa_hifiiq/bin/llama-simple
+```
+
+### Makefile — Xtensa HiFi 5s and HiFi iQ
+
+```bash
+# XTENSA_CORE / XTENSA_SYSTEM set for the core you are building for
+make -f Makefile.xtensa hifi5s     # -> bld_hifi5s/xa_simple_llama_test
+make -f Makefile.xtensa hifiiq     # -> bld_hifiiq/xa_simple_llama_test
 ```
 
 ----
@@ -72,8 +88,6 @@ make -f Makefile.xtensa BUILD_DIR=bin_xtensa
 ## Models
 
 Models must be in [GGUF](https://github.com/ggerganov/ggml/blob/master/docs/gguf.md) format. Download GGUF models directly from [Hugging Face](https://huggingface.co/models?library=gguf&sort=trending).
-
-**HiFi5s DSP optimization is implemented for Q8_0 only.** GGUF models with other quantization will use unoptimized plain C code.
 
 ----
 
@@ -92,7 +106,7 @@ Models must be in [GGUF](https://github.com/ggerganov/ggml/blob/master/docs/gguf
 **Model:** [SmolLM2-360M-Instruct-GGUF](https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct-GGUF/tree/main)
 
 ```bash
-xt-run --memlimit=4096 --mem_model build_xtensa/bin/llama-simple \
+xt-run --memlimit=4096 --mem_model build_xtensa_hifi5s/bin/llama-simple \
   -m <path>/SmolLM2-360M-Instruct-Q8_0.gguf \
   -n 32 "Answer in one sentence: What is the capital of France?"
 ```
@@ -102,7 +116,7 @@ xt-run --memlimit=4096 --mem_model build_xtensa/bin/llama-simple \
 **Model:** [TinyLlama-1.1B-Chat-v0.3-GGUF](https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v0.3-GGUF/tree/main)
 
 ```bash
-xt-run --memlimit=4096 --mem_model build_xtensa/bin/llama-simple \
+xt-run --memlimit=4096 --mem_model build_xtensa_hifi5s/bin/llama-simple \
   -m <path>/TinyLlama-1.1B-chat-v0.3-Q8_0.gguf \
   -n 32 "Who is Harrison Ford?"
 ```
@@ -112,14 +126,16 @@ xt-run --memlimit=4096 --mem_model build_xtensa/bin/llama-simple \
 **Model:** [Qwen2.5-0.5B-Instruct-GGUF](https://huggingface.co/bartowski/Qwen2.5-0.5B-Instruct-GGUF/tree/main)
 
 ```bash
-xt-run --memlimit=4096 --mem_model build_xtensa/bin/llama-simple \
+xt-run --memlimit=4096 --mem_model build_xtensa_hifi5s/bin/llama-simple \
   -m <path>/Qwen2.5-0.5B-Instruct-Q8_0.gguf \
   -n 32 "Answer in one sentence: What is water made of?"
 ```
 
 > **Note:** Output quality depends on the model used.
 
-> For Makefile builds, replace `build_xtensa/bin/llama-simple` with `bin_xtensa/xa_simple_llama_test`.
+> Replace `build_xtensa_hifi5s/bin/llama-simple` in the examples with the binary you built: `build_xtensa_hifi5s/bin/llama-simple` or
+> `build_xtensa_hifiiq/bin/llama-simple` (CMake), `bld_hifi5s/xa_simple_llama_test` or `bld_hifiiq/xa_simple_llama_test` (Makefile).
+> Run each binary with `XTENSA_SYSTEM` / `XTENSA_CORE` set for the core it was built for.
 
 ---
 

@@ -25,8 +25,17 @@
 
 #include "xtensa_hifi.h"
 
-#if defined(HIFI5S_OPT)
+#if defined(__XTENSA__)
+#define PROFILE 1
+#define GMON_PROFILE 1
+#endif
+
+#if defined(PROFILE)
+#if XCHAL_HAVE_HIFIN //for HiFi iQ
+#include <xtensa/tie/xt_hifin.h>
+#else
 #include <xtensa/tie/xt_hifi2.h>
+#endif
 #include <sys/times.h>
 #include <xtensa/hal.h>
 #include <xtensa/sim.h>
@@ -44,6 +53,19 @@ static void print_usage(int, char ** argv) {
     printf("\n");
 }
 
+// Set cache attribute to Write Back No Allocate when the last argument is -wbna
+void set_wbna(int *argc, char *argv[])
+{
+    if ( *argc > 1 && !strcmp(argv[*argc-1], "-wbna") ) {
+#ifdef __XCC__
+        extern char _memmap_cacheattr_wbna_trapnull;
+
+        xthal_set_cacheattr((unsigned)&_memmap_cacheattr_wbna_trapnull);
+#endif
+        (*argc)--;
+    }
+}
+
 int main(int argc, char ** argv) {
 #ifdef BARE_METAL_TEST
     printf("**** simple main start ****\n"); fflush(stdout);
@@ -56,7 +78,11 @@ int main(int argc, char ** argv) {
     bool prompt_set = false;
     // number of layers to offload to the GPU
 
-#if defined(HIFI5S_OPT)
+    // NOTE: set_wbna() should be called before any other dynamic
+    // adjustment of the region attributes for cache.
+    set_wbna(&argc, argv);
+
+#if defined(PROFILE)
 struct  tms *full_timestart, *full_timestop;
 #endif
 
@@ -124,7 +150,7 @@ struct  tms *full_timestart, *full_timestop;
         }
     }
 
-#if defined(HIFI5S_OPT)
+#if defined(PROFILE)
     full_timestart = (struct tms *)malloc(sizeof(struct tms) * n_predict);
     full_timestop  = (struct tms *)malloc(sizeof(struct tms) * n_predict);
 #endif
@@ -137,6 +163,10 @@ struct  tms *full_timestart, *full_timestop;
 
     llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = ngl;
+#ifdef BARE_METAL_TEST
+    // Disable mmap for bare metal to allow tensors to be loaded into HiFi5S buffers
+    model_params.use_mmap = false;
+#endif
 
     llama_model * model = llama_load_model_from_file(model_path.c_str(), model_params);
 
@@ -252,11 +282,11 @@ struct  tms *full_timestart, *full_timestop;
     int n_decode = 0;
     llama_token new_token_id;
 
-#if defined(HIFI5S_OPT)
+#if defined(GMON_PROFILE)
     xt_iss_client_command("all", "enable");
 #endif
     for (int n_pos = 0; n_pos + batch.n_tokens < n_prompt + n_predict; ) {
-#if defined(HIFI5S_OPT)
+#if defined(PROFILE)
         times(&full_timestart[n_decode]);
 #endif
         // evaluate the current batch with the transformer model
@@ -264,7 +294,7 @@ struct  tms *full_timestart, *full_timestop;
             fprintf(stderr, "%s : failed to eval, return code %d\n", __func__, 1);
             return 1;
         }
-#if defined(HIFI5S_OPT)
+#if defined(PROFILE)
         times(&full_timestop[n_decode]);
 #endif
 
@@ -296,7 +326,7 @@ struct  tms *full_timestart, *full_timestop;
         }
     }
 
-#if defined(HIFI5S_OPT)
+#if defined(GMON_PROFILE)
     xt_iss_client_command("all", "disable");
 #endif
 
@@ -306,7 +336,7 @@ struct  tms *full_timestart, *full_timestop;
     printf("\n**** decode is completed ****\n");
     fflush(stdout);
 
-#if !defined (HIFI5S_OPT)
+#if !defined (PROFILE)
     fprintf(stderr, "\n%s: decoded %d tokens in %.2f s, speed: %.2f t/s\n",
             __func__, n_decode, (t_main_end - t_main_start) / 1000000.0f, n_decode / ((t_main_end - t_main_start) / 1000000.0f));
 
@@ -417,7 +447,7 @@ struct  tms *full_timestart, *full_timestop;
     llama_free_model(model);
 #endif
 
-#if defined(HIFI5S_OPT)
+#if defined(PROFILE)
     free(full_timestart);
     free(full_timestop);
 #endif

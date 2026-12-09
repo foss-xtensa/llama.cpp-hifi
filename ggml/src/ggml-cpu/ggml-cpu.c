@@ -19,6 +19,17 @@
 #include "xtensa_hifi.h"
 #endif
 
+#if defined(__XTENSA__)
+#include <xtensa/config/core-isa.h>
+#if defined(XCHAL_HAVE_HIFI_IQ) && XCHAL_HAVE_HIFI_IQ
+#include <xtensa/tie/xt_hifi16.h>   /* HiFi iQ intrinsics: AE_INTL64QM2NX8, AE_MMMA8A8QA1X8X8HT, ... */
+#endif
+#endif
+
+#if defined(BARE_METAL_TEST) && defined(HIFIIQ_OPT)
+#include <xtensa/tie/xt_hifin.h>    /* HiFi iQ 8-lane f32 intrinsics: AE_LAVN_2XF32_XP, AE_MULAN_2XF32, ... */
+#endif
+
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
 #elif !defined(__FreeBSD__) && !defined(__NetBSD__) && !defined(__OpenBSD__)
@@ -1379,7 +1390,7 @@ inline static void ggml_vec_cpy_i32(const int n, int32_t * y, const int32_t * x)
 inline static void ggml_vec_set_f16(const int n, ggml_fp16_t * x, const int32_t v) { for (int i = 0; i < n; ++i) x[i] = v; }
 inline static void ggml_vec_set_bf16(const int n, ggml_bf16_t * x, const ggml_bf16_t v) { for (int i = 0; i < n; ++i) x[i] = v; }
 
-#ifndef HIFI5S_OPT
+#if !defined(HIFI5S_OPT)
 inline static void ggml_vec_add_f32 (const int n, float * z, const float * x, const float * y) { for (int i = 0; i < n; ++i) z[i]  = x[i] + y[i]; }
 inline static void ggml_vec_add1_f32(const int n, float * z, const float * x, const float   v) { for (int i = 0; i < n; ++i) z[i]  = x[i] + v;    }
 inline static void ggml_vec_acc_f32 (const int n, float * y, const float * x)                  { for (int i = 0; i < n; ++i) y[i] += x[i];        }
@@ -1457,10 +1468,8 @@ inline static void ggml_vec_sub_f32(const int n, float * z, const float * x, con
 inline static void ggml_vec_set_f32 (const int n, float * x, const float   v)                  { for (int i = 0; i < n; ++i) x[i]  = v;           }
 inline static void ggml_vec_cpy_f32 (const int n, float * y, const float * x)
 { 
-    //for (int i = 0; i < n; ++i) y[i]  = x[i];
     memcpy(y, x, n * sizeof(float));
 }
-//inline static void ggml_vec_neg_f32 (const int n, float * y, const float * x)                  { for (int i = 0; i < n; ++i) y[i]  = -x[i];       }
 inline static void ggml_vec_neg_f32 (const int n, float * y, const float * x) {
     xtfloatx4 *p_x4 = (xtfloatx4 *)x;
     xtfloatx4 *p_y4 = (xtfloatx4 *)y;
@@ -1487,6 +1496,232 @@ inline static void ggml_vec_mul_f32(const int n, float * z, const float * x, con
 inline static void ggml_vec_div_f32 (const int n, float * z, const float * x, const float * y) { for (int i = 0; i < n; ++i) z[i]  = x[i]/y[i];   }
 #endif // HIFI5_OPT
 
+#if defined(BARE_METAL_TEST) && defined(HIFIIQ_OPT)
+/* ======================================================================================================
+ * HiFi-iQ float32 kernels (ported from the LocalVQE baseline, hifiiq_vec.cpp, items 1-3).
+ * Kept static + noinline so they stay named symbols in ISS / profiler reports.
+ *   lvqe_hifiiq_dot_f32          -> ggml_vec_dot_f32
+ *   lvqe_hifiiq_im2col_copy_f32  -> ggml_compute_forward_im2col_f32 fast path (s0 == 1)
+ *   lvqe_hifiiq_im2col_rows_f32  -> ggml_compute_forward_im2col_f32 fast path (s0 != 1 / 1 KB row stride)
+ * ====================================================================================================== */
+
+// Float32 dot product: return sum_{i=0}^{n-1} x[i] * y[i]
+//
+// Architecture:
+//   - 4 independent 8-lane float32 accumulators (acc0..acc3) to break the
+//     AE_MULAN_2XF32 ~4-cycle accumulator recurrence
+//   - Main loop: 4-way unrolled (32 elements/iter), branch-free
+//   - Aligning loads throughout (GGML_MEM_ALIGN=16, not 32-byte guaranteed)
+//   - Unified XP tail handles all remaining elements; no scalar cleanup loop
+//   - Valid for mixed/runtime-variable n (1 to 4096+)
+//
+// Verified performance (hifiiq_ao_so7_2GB ISS):
+//   n=512  : 115 cy, 0.22 cy/elem — 13.52x vs scalar baseline (1555 cy)
+//   n=4096 : 561 cy, 0.14 cy/elem — near dual-load bandwidth floor
+// Correctness: rel_err < 1e-5 for n=1..4096, all alignment offsets 0-3 bytes
+static __attribute__((noinline))
+float lvqe_hifiiq_dot_f32(int n, const float * restrict x,
+                          const float * restrict y)
+{
+    /* 4 independent 8-lane float32 accumulators */
+    xb_vecN_2xf32 acc0 = AE_ZERON_2XF32();
+    xb_vecN_2xf32 acc1 = AE_ZERON_2XF32();
+    xb_vecN_2xf32 acc2 = AE_ZERON_2XF32();
+    xb_vecN_2xf32 acc3 = AE_ZERON_2XF32();
+
+    xb_vecN_2xf32 vx0, vy0, vx1, vy1, vx2, vy2, vx3, vy3;
+
+    const xb_vecN_2xf32 *restrict px = (const xb_vecN_2xf32 *)x;
+    const xb_vecN_2xf32 *restrict py = (const xb_vecN_2xf32 *)y;
+
+    valign al_x = AE_LAN_2XF32_PP(px);
+    valign al_y = AE_LAN_2XF32_PP(py);
+
+    int nbytes = n * (int)sizeof(float);
+
+    /* Main loop: 4-way unrolled (32 elements / 128 bytes per iter).
+     * acc0..acc3 are independent chains; SWP can pipeline all 4 FMAs. */
+    while (nbytes >= 128) {
+        AE_LAVN_2XF32_XP(vx0, al_x, px, 32);
+        AE_LAVN_2XF32_XP(vy0, al_y, py, 32);
+        AE_MULAN_2XF32(acc0, vx0, vy0);
+
+        AE_LAVN_2XF32_XP(vx1, al_x, px, 32);
+        AE_LAVN_2XF32_XP(vy1, al_y, py, 32);
+        AE_MULAN_2XF32(acc1, vx1, vy1);
+
+        AE_LAVN_2XF32_XP(vx2, al_x, px, 32);
+        AE_LAVN_2XF32_XP(vy2, al_y, py, 32);
+        AE_MULAN_2XF32(acc2, vx2, vy2);
+
+        AE_LAVN_2XF32_XP(vx3, al_x, px, 32);
+        AE_LAVN_2XF32_XP(vy3, al_y, py, 32);
+        AE_MULAN_2XF32(acc3, vx3, vy3);
+
+        nbytes -= 128;
+    }
+
+    /* Handle remaining full 8-element chunks (1-3 chunks = 8-24 elements) */
+    while (nbytes >= 32) {
+        AE_LAVN_2XF32_XP(vx0, al_x, px, 32);
+        AE_LAVN_2XF32_XP(vy0, al_y, py, 32);
+        AE_MULAN_2XF32(acc0, vx0, vy0);
+        nbytes -= 32;
+    }
+
+    /* Tail: 0..7 remaining elements (0..31 bytes).
+     * Variable-length load zero-fills unused lanes — no scalar cleanup needed. */
+    if (nbytes > 0) {
+        AE_LAVN_2XF32_XP(vx0, al_x, px, nbytes);
+        AE_LAVN_2XF32_XP(vy0, al_y, py, nbytes);
+        AE_MULAN_2XF32(acc0, vx0, vy0);
+    }
+
+    /* Combine 4 accumulators and reduce to scalar */
+    acc0 = AE_ADDN_2XF32(acc0, acc1);
+    acc2 = AE_ADDN_2XF32(acc2, acc3);
+    acc0 = AE_ADDN_2XF32(acc0, acc2);
+    return AE_RADDN_2XF32(acc0);
+}
+
+// im2col copy run (from the hifi-coder im2col run, hand_optimized/
+// ggml_compute_forward_im2col_opt.c, scatter_8f/scatter_nf):
+//   dst[i * dst_stride] = src[i],  i in [0, cnt)
+// One aligning vector load fetches 8 consecutive src floats; each lane is
+// then stored to its strided dst slot. The store side stays one float per
+// store: HiFi-iQ has no scatter store, and the dst stride (IC*KH*KW floats)
+// is far apart. Saves 7 of every 8 loads. Copy only, so bit-exact.
+static inline __attribute__((always_inline)) void lvqe_hifiiq_store8_strided(xb_vecN_2xf32 v, xtfloat **pp, int step)
+{
+    xtfloat *p = *pp;
+    AE_SSN_2XF32_XP(v, p, step);
+    AE_SSN_2XF32_XP(AE_MOVN_2XF32_FROMF32(AE_SELSN_2XF32(v, 1)), p, step);
+    AE_SSN_2XF32_XP(AE_MOVN_2XF32_FROMF32(AE_SELSN_2XF32(v, 2)), p, step);
+    AE_SSN_2XF32_XP(AE_MOVN_2XF32_FROMF32(AE_SELSN_2XF32(v, 3)), p, step);
+    AE_SSN_2XF32_XP(AE_MOVN_2XF32_FROMF32(AE_SELSN_2XF32(v, 4)), p, step);
+    AE_SSN_2XF32_XP(AE_MOVN_2XF32_FROMF32(AE_SELSN_2XF32(v, 5)), p, step);
+    AE_SSN_2XF32_XP(AE_MOVN_2XF32_FROMF32(AE_SELSN_2XF32(v, 6)), p, step);
+    AE_SSN_2XF32_XP(AE_MOVN_2XF32_FROMF32(AE_SELSN_2XF32(v, 7)), p, step);
+    *pp = p;
+}
+
+static __attribute__((noinline))
+void lvqe_hifiiq_im2col_copy_f32(const float * restrict src,
+                                 float * restrict dst,
+                                 int cnt, int dst_stride)
+{
+    if (cnt <= 0) return;
+
+    const int step = dst_stride * (int)sizeof(float);
+    xtfloat *p = (xtfloat *)dst;
+
+    const xb_vecN_2xf32 *ps = (const xb_vecN_2xf32 *)src;
+    valign al = AE_LAN_2XF32_PP(ps);
+
+    int rem = cnt;
+    while (rem >= 8) {
+        xb_vecN_2xf32 v;
+        AE_LAVN_2XF32_XP(v, al, ps, 32);
+        lvqe_hifiiq_store8_strided(v, &p, step);
+        rem -= 8;
+    }
+    if (rem > 0) {
+        xb_vecN_2xf32 v;
+        AE_LAVN_2XF32_XP(v, al, ps, rem * (int)sizeof(float));
+        AE_SSN_2XF32_XP(v, p, step);
+        if (rem > 1) AE_SSN_2XF32_XP(AE_MOVN_2XF32_FROMF32(AE_SELSN_2XF32(v, 1)), p, step);
+        if (rem > 2) AE_SSN_2XF32_XP(AE_MOVN_2XF32_FROMF32(AE_SELSN_2XF32(v, 2)), p, step);
+        if (rem > 3) AE_SSN_2XF32_XP(AE_MOVN_2XF32_FROMF32(AE_SELSN_2XF32(v, 3)), p, step);
+        if (rem > 4) AE_SSN_2XF32_XP(AE_MOVN_2XF32_FROMF32(AE_SELSN_2XF32(v, 4)), p, step);
+        if (rem > 5) AE_SSN_2XF32_XP(AE_MOVN_2XF32_FROMF32(AE_SELSN_2XF32(v, 5)), p, step);
+        if (rem > 6) AE_SSN_2XF32_XP(AE_MOVN_2XF32_FROMF32(AE_SELSN_2XF32(v, 6)), p, step);
+    }
+}
+
+// ── im2col, channel-block / column-inner  ──────────────────
+// dst[iow][iic][ikh][ikw]: for one (iow, channel block) the destination is ONE
+// contiguous run of CB*KH*KW floats, written through a single store stream
+// (variable-length aligning store, any alignment). Channel blocks are the OUTER
+// loop so the source working set is only CB planes x KH rows (CB = 4: 4 x 4
+// rows x 524 B = 8 KB for IW = 131) instead of all IC planes (67 KB for IC =
+// 32, which fills the 64 KB D-cache and thrashes). CB = 4 channels x 64 B is
+// also exactly one 256 B D-cache line of the destination row.
+// Each KW-float source chunk is one variable-length aligning vector load and
+// one variable-length store; zero rows (vertical padding) store a zero vector.
+// Edge columns (horizontal padding) take a scalar path.
+#define LVQE_IM2COL_CB 4
+
+static inline __attribute__((always_inline))
+void lvqe_hifiiq_im2col_rows_impl(const float * src, int ofs1, int IW, int IH, int IC,
+                        int KH, const int KW, int s0, int p0, int s1, int p1,
+                        int ioh, int OW, int ith, int nth, float * dst)
+{
+    const int KR = KH * KW;
+    const int row_stride = IC * KR;
+    const int cbytes = KW * (int)sizeof(float);
+
+    int roff[8];   // source row offset (floats) per kernel row, -1 if out of range
+    for (int ikh = 0; ikh < KH; ++ikh) {
+        const int iih = ioh * s1 - p1 + ikh;
+        roff[ikh] = (iih >= 0 && iih < IH) ? iih * IW : -1;
+    }
+
+    for (int c0 = ith * LVQE_IM2COL_CB; c0 < IC; c0 += nth * LVQE_IM2COL_CB) {
+        const int c1 = (c0 + LVQE_IM2COL_CB < IC) ? c0 + LVQE_IM2COL_CB : IC;
+        for (int iow = 0; iow < OW; ++iow) {
+            float * d0 = dst + (size_t)iow * row_stride + (size_t)c0 * KR;
+            const int iiw0 = iow * s0 - p0;
+            if (iiw0 >= 0 && iiw0 + KW <= IW) {
+                xb_vecN_2xf32 * pd = (xb_vecN_2xf32 *)d0;
+                valign st = AE_ZALIGN();
+                for (int iic = c0; iic < c1; ++iic) {
+                    const char * pl = (const char *)src + (size_t)iic * ofs1;
+                    for (int ikh = 0; ikh < KH; ++ikh) {
+                        xb_vecN_2xf32 v;
+                        if (roff[ikh] < 0) {
+                            v = AE_ZERON_2XF32();
+                        } else {
+                            const xb_vecN_2xf32 * ps =
+                                (const xb_vecN_2xf32 *)(pl + (size_t)(roff[ikh] + iiw0) * sizeof(float));
+                            valign al = AE_LAN_2XF32_PP(ps);
+                            AE_LAVN_2XF32_XP(v, al, ps, cbytes);
+                        }
+                        AE_SAVN_2XF32_XP(v, st, pd, cbytes);
+                    }
+                }
+                AE_SAN_2XF32POS_FP(st, pd);
+            } else {
+                float * d = d0;
+                for (int iic = c0; iic < c1; ++iic) {
+                    const float * pl = (const float *)((const char *)src + (size_t)iic * ofs1);
+                    for (int ikh = 0; ikh < KH; ++ikh, d += KW) {
+                        const int off = roff[ikh];
+                        for (int i = 0; i < KW; ++i) {
+                            const int iiw = iiw0 + i;
+                            d[i] = (off >= 0 && iiw >= 0 && iiw < IW) ? pl[off + iiw] : 0.0f;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static __attribute__((noinline))
+bool lvqe_hifiiq_im2col_rows_f32(const float * src, int ofs1, int IW, int IH, int IC,
+                                 int KH, int KW, int s0, int p0, int s1, int p1,
+                                 int ioh, int OW, int ith, int nth, float * dst)
+{
+    if (KH < 1 || KH > 8 || KW < 2 || KW > 8) return false;
+    switch (KW) {
+        case 3: lvqe_hifiiq_im2col_rows_impl(src, ofs1, IW, IH, IC, KH, 3, s0, p0, s1, p1, ioh, OW, ith, nth, dst); break;
+        case 4: lvqe_hifiiq_im2col_rows_impl(src, ofs1, IW, IH, IC, KH, 4, s0, p0, s1, p1, ioh, OW, ith, nth, dst); break;
+        default: lvqe_hifiiq_im2col_rows_impl(src, ofs1, IW, IH, IC, KH, KW, s0, p0, s1, p1, ioh, OW, ith, nth, dst); break;
+    }
+    return true;
+}
+#endif // BARE_METAL_TEST && HIFIIQ_OPT
+
 #if !defined(HIFI5S_OPT)
 static void ggml_vec_dot_f32(int n, float * restrict s, size_t bs, const float * restrict x, size_t bx, const float * restrict y, size_t by, int nrc) {
    assert(nrc == 1);
@@ -1494,6 +1729,12 @@ static void ggml_vec_dot_f32(int n, float * restrict s, size_t bs, const float *
    UNUSED(bx);
    UNUSED(by);
    UNUSED(bs);
+
+#if defined(BARE_METAL_TEST) && defined(HIFIIQ_OPT)
+    // HiFi-iQ: 8-lane float32 SIMD kernel, 4 accumulators, valid for all n.
+    *s = lvqe_hifiiq_dot_f32(n, x, y);
+    return;
+#endif
 
 #if defined(GGML_SIMD)
     float sumf = 0.0f;
@@ -1530,9 +1771,7 @@ static void ggml_vec_dot_f32(int n, float * restrict s, size_t bs, const float *
 
     *s = sumf;
 }
-#endif
-
-#if defined(HIFI5S_OPT)
+#else
 static void ggml_vec_dot_f32(int n, float * restrict s, size_t bs, const float * restrict x, size_t bx, const float * restrict y, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
@@ -1540,21 +1779,34 @@ static void ggml_vec_dot_f32(int n, float * restrict s, size_t bs, const float *
     UNUSED(by);
     UNUSED(bs);
 
-    xtfloatx4 sumfx4 = ZERO_SX4();
+    int loopcnt = n >> 2, rem = n & 0x3;
     xtfloatx4 *p_x4 = (xtfloatx4 *)x;
     xtfloatx4 *p_y4 = (xtfloatx4 *)y;
 
-    for (int i = 0; i < (n>>2); i++) {
-        MADD_SX4(sumfx4, p_x4[i], p_y4[i]);
+    ae_valignx2 ax0 = AE_LA128_PP(p_x4);
+    ae_valignx2 ay1 = AE_LA128_PP(p_y4);
+    xtfloatx2 sumfx2 = ZERO_SX2();
+    for (int i = 0; i < loopcnt; i++) {
+        xtfloatx2 x00, x01, y00, y01;
+        AE_LASX2X2_IP(x00, x01, ax0, p_x4);
+        AE_LASX2X2_IP(y00, y01, ay1, p_y4);
+        MADD_SX2(sumfx2, x00, y00);
+        MADD_SX2(sumfx2, x01, y01);
+        MADD_SX2(sumfx2, x00, y00);
+        MADD_SX2(sumfx2, x01, y01);
     }
-    xtfloat sumf = RADD_SX4(sumfx4);
-
     // handle remaining elements
-    for (int i = ((n>>2)<<2); i < n; i++) {
-        xthalf d_x, d_y;
-        MADD_S(sumf, x[i], y[i]);
+    if(rem)
+    {
+        xtfloatx2 x00, x01, y00, y01;
+        AE_LAVSX2X2_XP(x00, x01, ax0, p_x4, rem * 4);
+        AE_LAVSX2X2_XP(y00, y01, ay1, p_y4, rem * 4);
+        MADD_SX2(sumfx2, x00, y00);
+        MADD_SX2(sumfx2, x01, y01);
+        MADD_SX2(sumfx2, x00, y00);
+        MADD_SX2(sumfx2, x01, y01);
     }
-    xtfloat_storei(sumf, s, 0);
+    *s = RADD_SX2(sumfx2);
 }
 #endif
 
@@ -1668,9 +1920,7 @@ static void ggml_vec_dot_f16(int n, float * restrict s, size_t bs, ggml_fp16_t *
 
     *s = sumf;
 }
-#endif
-
-#if defined(HIFI5S_OPT)
+#else
 static void ggml_vec_dot_f16(int n, float * restrict s, size_t bs, ggml_fp16_t * restrict x, size_t bx, ggml_fp16_t * restrict y, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
@@ -1678,24 +1928,22 @@ static void ggml_vec_dot_f16(int n, float * restrict s, size_t bs, ggml_fp16_t *
     UNUSED(by);
     UNUSED(bs);
 
-    xtfloatx4 sumfx4 = ZERO_SX4();
-    xthalfx4 *p_x4 = (xthalfx4 *)x;
-    xthalfx4 *p_y4 = (xthalfx4 *)y;
-
-    for (int i = 0; i < (n>>2); i++) {
-        //xthalfx4_loadip(d_x4, p_x4, 8);
-        //xthalfx4_loadip(d_y4, p_y4, 8);
-        MADD_SX4(sumfx4, xthalfx4_rtor_xtfloatx4(p_x4[i]),
-                        xthalfx4_rtor_xtfloatx4(p_y4[i]));
+    // FIX (w2w_mismatches/xt_isa_f16dbl): accumulate the f16 attention dot
+    // product in DOUBLE (ggml_float) instead of the single-precision xtfloatx4
+    // SIMD accumulator. This is byte-for-byte the reference scalar path
+    // (GGML_FP16_TO_FP32 unpack + ggml_float/double accumulate). Same fix that
+    // closed old-biggie's +1.5% PPL bias (see wikis/old-biggie-f16dot-rootcause.md);
+    // here we test whether it also stops the build-#47 w2w (turbo) token-flip
+    // mismatches. (NOTE: do NOT use xthalf_rtor_xtfloat() here -- that is a
+    // register reinterpret that mis-reads a raw ggml_fp16_t integer and yields
+    // garbage ~6e10; the correct scalar f16->f32 conversion is GGML_FP16_TO_FP32,
+    // exactly as the non-HiFi f16-ref path does.)
+    ggml_float sumf_d = 0.0;
+    for (int i = 0; i < n; i++) {
+        sumf_d += (ggml_float)(GGML_FP16_TO_FP32(x[i]) * GGML_FP16_TO_FP32(y[i]));
     }
-    xtfloat sumf = RADD_SX4(sumfx4);
-
-    // handle remaining elements
-    for (int i = ((n>>2)<<2); i < n; i++) {
-        xthalf d_x, d_y;
-        MADD_S(sumf, xthalf_rtor_xtfloat(x[i]), xthalf_rtor_xtfloat(y[i]));
-    }
-    xtfloat_storei(sumf, s, 0);
+    float sumf = (float)sumf_d;
+    *s = sumf;
 }
 #endif
 
@@ -1868,7 +2116,6 @@ inline static void ggml_vec_mad_f32_unroll(const int n, const int xs, const int 
 #endif
 }
 
-//inline static void ggml_vec_scale_f32(const int n, float * y, const float   v) { for (int i = 0; i < n; ++i) y[i] *= v;          }
 inline static void ggml_vec_scale_f32(const int n, float * y, const float   v) {
 #if defined(GGML_USE_ACCELERATE)
     vDSP_vsmul(y, 1, &v, y, 1, n);
@@ -1989,13 +2236,6 @@ inline static void ggml_vec_gelu_f32(const int n, float * y, const float * x) {
 inline static float ggml_gelu_quick_f32(float x) {
     return x*(1.0f/(1.0f+expf(GELU_QUICK_COEF*x)));
 }
-
-//inline static void ggml_vec_gelu_quick_f16(const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
-//    const uint16_t * i16 = (const uint16_t *) x;
-//    for (int i = 0; i < n; ++i) {
-//        y[i] = ggml_table_gelu_quick_f16[i16[i]];
-//    }
-//}
 
 #ifdef GGML_GELU_QUICK_FP16
 inline static void ggml_vec_gelu_quick_f32(const int n, float * y, const float * x) {
@@ -7496,7 +7736,902 @@ static void ggml_compute_forward_group_norm(
 }
 
 // ggml_compute_forward_mul_mat
-#if !defined(HIFI5S_OPT)
+#if defined(HIFI_REPACK)
+static inline void ggml_compute_forward_mul_mat_one_chunk_q8_repack(
+    const struct ggml_compute_params * params,
+    struct ggml_tensor * dst,
+    const int ir0_start,
+    const int ir0_end,
+    const int ir1_start,
+    const int ir1_end) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const bool src1_cont = ggml_is_contiguous(src1);
+    const int r2 = ne12 / ne02;
+    const int r3 = ne13 / ne03;
+
+    if (ir0_start >= ir0_end || ir1_start >= ir1_end) return;
+
+    const int nb_blocks  = ne00 / QK8_0;
+    const size_t nb_total = (size_t)src0->ne[1] * nb_blocks;
+
+    const float * w_scales = (const float *)src0->data;
+    const int8_t * w_quants = (const int8_t *)src0->data
+                              + nb_total * sizeof(float);
+
+    const int blck_0 = 16;
+    const int blck_1 = 16;
+    const size_t row_size = ggml_row_size(GGML_TYPE_Q8_0, ne10);
+    const int ne12ne1 = ne12 * ne1;
+    float tmp[32] __attribute__((aligned(16)));
+
+    /* Mirror ggml_compute_forward_mul_mat_one_chunk: when src1 is already Q8_0,
+     * read it directly; otherwise ggml already quantized it into params->wdata. */
+    const char * wdata_src1 = (src1->type == GGML_TYPE_Q8_0)
+        ? (const char *)src1->data
+        : (const char *)params->wdata;
+
+    for (int iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
+        for (int iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+            for (int ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1++) {
+                const int i13 = ir1 / ne12ne1;
+                const int i12 = (ir1 - i13 * ne12ne1) / ne1;
+                const int i11 = (ir1 - i13 * ne12ne1 - i12 * ne1);
+                (void)r2; (void)r3;
+
+                const char * src1_col = wdata_src1 +
+                    (src1_cont || src1->type != GGML_TYPE_Q8_0
+                        ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                        : (i11 * (ptrdiff_t)nb11 + i12 * (ptrdiff_t)nb12 + i13 * (ptrdiff_t)nb13));
+                float * dst_col = (float *)((char *)dst->data
+                    + (i11 * nb1 + i12 * nb2 + i13 * nb3));
+
+                const block_q8_0 * restrict y = (const block_q8_0 *)src1_col;
+                xtfloat * pout = tmp;
+                int memcpy_size = (MIN(iir0 + blck_0, ir0_end) - iir0) * sizeof(float);
+                int loopcnt = ((iir0 + blck_0) < ir0_end) ? (iir0 + blck_0) : ir0_end;
+#if !defined(HIFI5S_OPT) && !defined(HIFIIQ_OPT)
+                {
+                int ir0;
+                for (ir0 = iir0; ir0 <= loopcnt - 4; ir0+=4) 
+                {
+                    const float *pws = w_scales + ((size_t)ir0 * nb_blocks);
+                    const int8_t * wq0 = (w_quants + ((size_t)(ir0+0) * nb_blocks) * QK8_0);
+                    const int8_t * wq1 = (w_quants + ((size_t)(ir0+1) * nb_blocks) * QK8_0);
+                    const int8_t * wq2 = (w_quants + ((size_t)(ir0+2) * nb_blocks) * QK8_0);
+                    const int8_t * wq3 = (w_quants + ((size_t)(ir0+3) * nb_blocks) * QK8_0);
+
+                    float sumf0, sumf1, sumf2, sumf3;
+                    sumf0 = sumf1 = sumf2= sumf3 = 0.0f;
+                    for (int ib = 0; ib < nb_blocks; ib++) {
+                        const int8_t * aq = (const int8_t *)y[ib].qs;
+
+                        int acc0, acc1, acc2, acc3;
+                        acc0 = acc1 = acc2 = acc3 = 0;
+                        for (int j = 0; j < QK8_0; j++) {
+                            acc0 += wq0[ib*QK8_0+j]*aq[j];
+                            acc1 += wq1[ib*QK8_0+j]*aq[j];
+                            acc2 += wq2[ib*QK8_0+j]*aq[j];
+                            acc3 += wq3[ib*QK8_0+j]*aq[j];
+                        }
+                        float ws0, ws1, ws2, ws3;
+                        ws0 = *pws++; ws1 = *pws++; ws2 = *pws++; ws3 = *pws++;
+                        float as = GGML_FP16_TO_FP32(y[ib].d);
+                        sumf0 += acc0 * (ws0 * as);
+                        sumf1 += acc1 * (ws1 * as);
+                        sumf2 += acc2 * (ws2 * as);
+                        sumf3 += acc3 * (ws3 * as);
+                    }
+                    *pout++ = sumf0;
+                    *pout++ = sumf1;
+                    *pout++ = sumf2;
+                    *pout++ = sumf3;
+                }
+
+                for (; ir0 < loopcnt; ir0++) {
+                    const float *pws = w_scales + ((size_t)ir0 * nb_blocks);
+                    const int8_t * wq0 = (w_quants + ((size_t)(ir0+0) * nb_blocks) * QK8_0);
+
+                    float sumf0 = 0.0f;
+                    for (int ib = 0; ib < nb_blocks; ib++) {
+                        const int8_t * aq = (const int8_t *)y[ib].qs;
+
+                        int acc0 = 0;
+                        for (int j = 0; j < QK8_0; j++) {
+                            acc0 += wq0[ib*QK8_0+j]*aq[j];
+                        }
+                        float ws0 = *pws++;
+                        float as = GGML_FP16_TO_FP32(y[ib].d);
+                        sumf0 += acc0 * (ws0 * as);
+                    }
+                    *pout++ = sumf0;
+                }
+                }
+#elif defined(HIFIIQ_OPT)
+                {
+                int ir0;
+                const vbool2N vb = AE_LTRS2N(32);
+                const xb_vec2Nx8 vzero = AE_ZERO2NX8();
+                /* zero biases for the int8 matrix inputs, all lanes valid */
+                AE_MOVZBV((xb_vecNx16)0);
+                AE_MOVZBIASCV(vzero);
+                AE_MOVVALIDVB(vb);
+
+                /* results of every 4-row group / tail row are appended to tmp[] through one aligning store */
+                valign vo = AE_ZALIGN();
+                xb_vecN_2xf32 * pO = (xb_vecN_2xf32 *)pout;
+
+                /* ---- 4 rows per iteration; ib loop = 1 activation block per iteration ---- */
+
+                const xb_vecN_2xf32 * ps = (const xb_vecN_2xf32 *)(w_scales + ((size_t)iir0 * nb_blocks));
+                valign aligns = AE_LA_PP((const xb_vec2Nx8 *)ps);
+                /* ---- 8 rows per iteration: two consecutive pre-interleaved 4-row groups (A = rows 0-3, B = rows 4-7).
+                 *      ib loop = 1 activation block per iteration.  Per block: 8 weight loads, 1 activation load,
+                 *      4 x AE_MMMA8A8QA1X8X8HT (vr = group A tile, vs = group B tile) -> 8 int32 dots (lane k = row k). ---- */
+                static const int32_t sel8_idx[8] __attribute__((aligned(32))) = { 0, 1, 2, 3, 8, 9, 10, 11 };
+                const xb_vecN_2x32v vsel8 = AE_LVN_2X32_I((const xb_vecN_2x32v *)sel8_idx, 0);   /* {A0..A3, B0..B3} */
+                for (ir0 = iir0; ir0 <= loopcnt - 8; ir0+=8)
+                {
+                    const xb_vec2Nx8 * p0 = (const xb_vec2Nx8 *)(w_quants + ((size_t)(ir0+0) * nb_blocks) * QK8_0);
+                    const xb_vec2Nx8 * p1 = (const xb_vec2Nx8 *)(w_quants + ((size_t)(ir0+1) * nb_blocks) * QK8_0);
+                    const xb_vec2Nx8 * p2 = (const xb_vec2Nx8 *)(w_quants + ((size_t)(ir0+2) * nb_blocks) * QK8_0);
+                    const xb_vec2Nx8 * p3 = (const xb_vec2Nx8 *)(w_quants + ((size_t)(ir0+3) * nb_blocks) * QK8_0);
+                    const xb_vec2Nx8 * p4 = (const xb_vec2Nx8 *)(w_quants + ((size_t)(ir0+4) * nb_blocks) * QK8_0);
+                    const xb_vec2Nx8 * p5 = (const xb_vec2Nx8 *)(w_quants + ((size_t)(ir0+5) * nb_blocks) * QK8_0);
+                    const xb_vec2Nx8 * p6 = (const xb_vec2Nx8 *)(w_quants + ((size_t)(ir0+6) * nb_blocks) * QK8_0);
+                    const xb_vec2Nx8 * p7 = (const xb_vec2Nx8 *)(w_quants + ((size_t)(ir0+7) * nb_blocks) * QK8_0);
+                    valign aw0 = AE_LA_PP(p0), aw1 = AE_LA_PP(p1), aw2 = AE_LA_PP(p2), aw3 = AE_LA_PP(p3);
+                    valign aw4 = AE_LA_PP(p4), aw5 = AE_LA_PP(p5), aw6 = AE_LA_PP(p6), aw7 = AE_LA_PP(p7);
+
+                    /* the interleaved scales of group A are [ib][4] floats at ps, group B follows right after (nb*4 floats) */
+                    const xb_vecN_2xf32 * psA = ps;
+                    const xb_vecN_2xf32 * psB = (const xb_vecN_2xf32 *)((const float *)ps + (size_t)4 * nb_blocks);
+                    valign alA = aligns;                                   /* stream A continues from the previous group */
+                    valign alB = AE_LA_PP((const xb_vec2Nx8 *)psB);
+                    const char *p_act = (const char*)&y[0].d;
+
+                    xb_vecN_2xf32 sumf = AE_ZERON_2XF32();
+                    for (int ib = 0; ib < nb_blocks; ib++) {
+                        xb_vec2Nx8 m0, m1, m2, m3, n0, n1, n2, n3, va;
+                        xb_vecN_2xf32 wa, wb;
+                        xb_f16 ash;
+
+                        AE_LAV2NX8_XP(m0, aw0, p0, QK8_0);
+                        AE_LAV2NX8_XP(m1, aw1, p1, QK8_0);
+                        AE_LAV2NX8_XP(m2, aw2, p2, QK8_0);
+                        AE_LAV2NX8_XP(m3, aw3, p3, QK8_0);
+                        AE_LAV2NX8_XP(n0, aw4, p4, QK8_0);
+                        AE_LAV2NX8_XP(n1, aw5, p5, QK8_0);
+                        AE_LAV2NX8_XP(n2, aw6, p6, QK8_0);
+                        AE_LAV2NX8_XP(n3, aw7, p7, QK8_0);
+
+                        AE_LSNXF16_XP(ash, (xb_f16*)p_act, 2);
+                        AE_L2U2NX8_XP(va, (xb_vec2Nx8 *)p_act, QK8_0);
+
+                        AE_LAVN_2XF32_XP(wa, alA, psA, 4 * (int)sizeof(float));   /* lanes 0-3 = ws0..ws3 */
+                        AE_LAVN_2XF32_XP(wb, alB, psB, 4 * (int)sizeof(float));   /* lanes 0-3 = ws4..ws7 */
+
+#ifndef WEIGHT_INTR_HIFIIQ
+                        AE_INTL64QM2NX8(m3, m2, m1, m0, m3, m2, m1, m0, vb, 0);
+                        AE_INTL64QM2NX8(n3, n2, n1, n0, n3, n2, n1, n0, vb, 0);
+#endif
+                        xb_vec2Nx32w acc = AE_ZERO2NX32W();
+                        AE_MMMA8A8QA1X8X8HT(acc, va, n0, m0, vb, 0);
+                        AE_MMMA8A8QA1X8X8HT(acc, va, n1, m1, vb, 1);
+                        AE_MMMA8A8QA1X8X8HT(acc, va, n2, m2, vb, 2);
+                        AE_MMMA8A8QA1X8X8HT(acc, va, n3, m3, vb, 3);
+
+                        xb_vecN_2x32v lo, hi;
+                        AE_MOV2VWL(hi, lo, acc);
+                        const xb_vecN_2xf32 accf = AE_FLOATN_2X32(AE_ADDN_2X32(hi, lo), 0);      /* lanes 0-7 = acc0..acc7 */
+                        const xb_vecN_2xf32 wsv  = AE_SELN_2XF32(wb, wa, vsel8);                 /* {ws0..ws3, ws4..ws7}   */
+                        const xb_vecN_2xf32 as   = AE_REPN_2XF32(AE_MOVN_2XF32_FROMF32(AE_CVTF32F16(ash)), 0);
+                        const xb_vecN_2xf32 tmpf = AE_MULN_2XF32(wsv, as);                      /* ws * as */
+#if defined(HIFI5S_NO_FMA_ACCUM)
+                        sumf = AE_ADDN_2XF32(sumf, AE_MULN_2XF32(accf, tmpf));                  /* 2 roundings, like the C code */
+#else
+                        AE_MULAN_2XF32(sumf, accf, tmpf);
+#endif
+                    }
+                    AE_SAVN_2XF32_XP(sumf, vo, pO, 8 * (int)sizeof(float));
+                    ps = psB;                                              /* both groups consumed: ps -> scales of the next group */
+                    aligns = alB;
+                }
+
+                /* ---- remainder: 4 rows per iteration; ib loop = 1 activation block per iteration ---- */
+                for (; ir0 <= loopcnt - 4; ir0+=4)
+                {
+                    const xb_vec2Nx8 * p0 = (const xb_vec2Nx8 *)(w_quants + ((size_t)(ir0+0) * nb_blocks) * QK8_0);
+                    const xb_vec2Nx8 * p1 = (const xb_vec2Nx8 *)(w_quants + ((size_t)(ir0+1) * nb_blocks) * QK8_0);
+                    const xb_vec2Nx8 * p2 = (const xb_vec2Nx8 *)(w_quants + ((size_t)(ir0+2) * nb_blocks) * QK8_0);
+                    const xb_vec2Nx8 * p3 = (const xb_vec2Nx8 *)(w_quants + ((size_t)(ir0+3) * nb_blocks) * QK8_0);
+                    /* interleaved scales of this 4-row group: [ib][4] floats */
+
+                    /* weight rows are contiguous (32 B per block): prime once, then AE_LAV2NX8_XP streams them */
+                    //TBD: use normal loads
+                    valign aw0 = AE_LA_PP(p0), aw1 = AE_LA_PP(p1), aw2 = AE_LA_PP(p2), aw3 = AE_LA_PP(p3);
+                    /* activation blocks are 34 B apart but AE_LAV*_XP advances at most 32 B -> re-prime per block */
+                    const char *p_act = (const char*)&y[0].d;
+
+                    xb_vecN_2xf32 sumf = AE_ZERON_2XF32();
+                    for (int ib = 0; ib < nb_blocks; ib++) {
+                        xb_vec2Nx8 m0, m1, m2, m3, va;
+                        xb_vecN_2xf32 wsv;
+                        xb_f16 ash;
+
+                        //TBD: use normal loads
+                        AE_LAV2NX8_XP(m0, aw0, p0, QK8_0);
+                        AE_LAV2NX8_XP(m1, aw1, p1, QK8_0);
+                        AE_LAV2NX8_XP(m2, aw2, p2, QK8_0);
+                        AE_LAV2NX8_XP(m3, aw3, p3, QK8_0);
+
+                        AE_LSNXF16_XP(ash, (xb_f16*)p_act, 2);
+                        AE_L2U2NX8_XP(va, (xb_vec2Nx8 *)p_act, QK8_0);
+
+                        AE_LAVN_2XF32_XP(wsv, aligns, ps, 4 * (int)sizeof(float));   /* lanes 0-3 = ws0..ws3 */
+
+                        /* 4 rows x 32 bytes -> 4 vectors, each = one 8-byte chunk of every row */
+                        //tbd: this is to be removed.
+#ifndef WEIGHT_INTR_HIFIIQ
+                        AE_INTL64QM2NX8(m3, m2, m1, m0, m3, m2, m1, m0, vb, 0);
+#endif
+                        /* 4 x (1x8 activation chunk) . (4x8 weight tile): 128 MACs; vs operand = 0 (only 4 rows) */
+                        xb_vec2Nx32w acc = AE_ZERO2NX32W();
+                        AE_MMMA8A8QA1X8X8HT(acc, va, vzero, m0, vb, 0);
+                        AE_MMMA8A8QA1X8X8HT(acc, va, vzero, m1, vb, 1);
+                        AE_MMMA8A8QA1X8X8HT(acc, va, vzero, m2, vb, 2);
+                        AE_MMMA8A8QA1X8X8HT(acc, va, vzero, m3, vb, 3);
+
+                        xb_vecN_2x32v lo, hi;
+                        AE_MOV2VWL(hi, lo, acc);
+                        const xb_vecN_2xf32 accf = AE_FLOATN_2X32(AE_ADDN_2X32(hi, lo), 0);   /* lanes 0-3 = acc0..acc3 */
+                        const xb_vecN_2xf32 as   = AE_REPN_2XF32(AE_MOVN_2XF32_FROMF32(AE_CVTF32F16(ash)), 0);
+                        const xb_vecN_2xf32 tmpf = AE_MULN_2XF32(wsv, as);                   /* ws * as */
+#if defined(HIFI5S_NO_FMA_ACCUM)
+                        sumf = AE_ADDN_2XF32(sumf, AE_MULN_2XF32(accf, tmpf));               /* 2 roundings, like the C code */
+#else
+                        AE_MULAN_2XF32(sumf, accf, tmpf);
+#endif
+                    }
+                    AE_SAVN_2XF32_XP(sumf, vo, pO, 4 * (int)sizeof(float));
+                }
+                /* ---- tail: remaining rows one at a time (scales stored sequentially per row) ---- */
+                for (; ir0 < loopcnt; ir0++) {
+                    const float * pws = w_scales + ((size_t)ir0 * nb_blocks);
+                    const xb_vec2Nx8 * p0 = (const xb_vec2Nx8 *)(w_quants + ((size_t)(ir0+0) * nb_blocks) * QK8_0);
+                    //TBD: use normal loads
+                    valign aw0 = AE_LA_PP(p0);
+                    const char *p_act = (const char*)&y[0].d;
+
+                    xb_vecN_2xf32 sumf = AE_ZERON_2XF32();
+                    for (int ib = 0; ib < nb_blocks; ib++) {
+                        xb_vec2Nx8 m0, m1, m2, m3, va;
+                        xb_f16 ash;
+
+                        //TBD: use normal loads
+                        AE_LAV2NX8_XP(m0, aw0, p0, QK8_0);
+                        AE_LSNXF16_XP(ash, (xb_f16*)p_act, 2);
+                        AE_L2U2NX8_XP(va, (xb_vec2Nx8 *)p_act, QK8_0);
+
+                        /* single row goes in the lane-0 slot, the other three rows are zero */
+                        AE_INTL64QM2NX8(m3, m2, m1, m0, vzero, vzero, vzero, m0, vb, 0);
+                        xb_vec2Nx32w acc = AE_ZERO2NX32W();
+                        AE_MMMA8A8QA1X8X8HT(acc, va, vzero, m0, vb, 0);
+                        AE_MMMA8A8QA1X8X8HT(acc, va, vzero, m1, vb, 1);
+                        AE_MMMA8A8QA1X8X8HT(acc, va, vzero, m2, vb, 2);
+                        AE_MMMA8A8QA1X8X8HT(acc, va, vzero, m3, vb, 3);
+
+                        xb_vecN_2x32v lo, hi;
+                        AE_MOV2VWL(hi, lo, acc);
+                        const xb_vecN_2xf32 accf = AE_FLOATN_2X32(AE_ADDN_2X32(hi, lo), 0);   /* lane 0 = acc0 */
+                        const xb_vecN_2xf32 wsv  = AE_MOVN_2XF32_FROMF32(*pws++);
+                        const xb_vecN_2xf32 as   = AE_MOVN_2XF32_FROMF32(AE_CVTF32F16(ash));
+                        const xb_vecN_2xf32 tmpf = AE_MULN_2XF32(wsv, as);
+#if defined(HIFI5S_NO_FMA_ACCUM)
+                        sumf = AE_ADDN_2XF32(sumf, AE_MULN_2XF32(accf, tmpf));
+#else
+                        AE_MULAN_2XF32(sumf, accf, tmpf);
+#endif
+                    }
+                    AE_SAVN_2XF32_XP(sumf, vo, pO, (int)sizeof(float));
+                }
+                AE_SAN_2XF32POS_FP(vo, pO);       /* flush the aligning store before tmp[] is copied out */
+                }
+#else //HIFI5S_OPT
+                {
+                int ir0;
+                    /* bound ensures ir0+3 stays within loopcnt; remainder handled by tail loop below */
+                    for (ir0 = iir0; ir0 <= loopcnt - 4; ir0+=4) 
+                    {
+                        xtfloat *pwsf32     = (xtfloat*)(w_scales + ((size_t)(ir0) * nb_blocks));
+
+                        ae_int8x16 * wq0 = (ae_int8x16 *)(w_quants + ((size_t)(ir0+0) * nb_blocks) * QK8_0);
+                        ae_int8x16 * wq1 = (ae_int8x16 *)(w_quants + ((size_t)(ir0+1) * nb_blocks) * QK8_0);
+                        ae_int8x16 * wq2 = (ae_int8x16 *)(w_quants + ((size_t)(ir0+2) * nb_blocks) * QK8_0);
+                        ae_int8x16 * wq3 = (ae_int8x16 *)(w_quants + ((size_t)(ir0+3) * nb_blocks) * QK8_0);
+
+                        xtfloatx2 sumf01 = 0.0f;
+                        xtfloatx2 sumf23 = 0.0f;
+                        ae_int32x2 sum01 = 0, sum23 = 0;
+                        xthalf *aq = (xthalf *)y;
+                        ae_valignx2 align_wqs0, align_wqs1, align_wqs2, align_wqs3;
+                        ae_valignx2 align_aqs = AE_LA128_PP((ae_int8x16 *)aq);
+                            align_wqs0 = AE_LA128_PP((ae_int8x16 *)wq0);
+                            align_wqs1 = AE_LA128_PP((ae_int8x16 *)wq1);
+                            align_wqs2 = AE_LA128_PP((ae_int8x16 *)wq2);
+                            align_wqs3 = AE_LA128_PP((ae_int8x16 *)wq3);
+
+                        ae_valign align_wqs = AE_LA64_PP(pwsf32);
+                        for (int ib = 0; ib < nb_blocks; ib++) {
+                            ae_int32x2 d0, d1, d;
+                            ae_int8x8 daq[4], dwq0[4], dwq1[4], dwq2[4], dwq3[4];
+                            xthalfx4 aqs, wqs0, wqs1, wqs2, wqs3;
+                            ae_int16x4 tmp16, tmp;
+                            xtfloatx2 acc1_f01, acc1_f23;
+
+                            AE_LA8X8X2_IP(dwq0[0], dwq0[1], align_wqs0, (ae_int8x16 *)wq0);
+                            AE_LA8X8X2_IP(dwq0[2], dwq0[3], align_wqs0, (ae_int8x16 *)wq0);
+                            AE_LA8X8X2_IP(dwq1[0], dwq1[1], align_wqs1, (ae_int8x16 *)wq1);
+                            AE_LA8X8X2_IP(dwq1[2], dwq1[3], align_wqs1, (ae_int8x16 *)wq1);
+                            AE_LA8X8X2_IP(dwq2[0], dwq2[1], align_wqs2, (ae_int8x16 *)wq2);
+                            AE_LA8X8X2_IP(dwq2[2], dwq2[3], align_wqs2, (ae_int8x16 *)wq2);
+                            AE_LA8X8X2_IP(dwq3[0], dwq3[1], align_wqs3, (ae_int8x16 *)wq3);
+                            AE_LA8X8X2_IP(dwq3[2], dwq3[3], align_wqs3, (ae_int8x16 *)wq3);
+
+                            AE_LAV16X4X2_XP(tmp16, tmp, align_aqs, (ae_int16 *)aq, 2);
+
+                            AE_LA8X8X2_IP(daq[0], daq[1], align_aqs, (ae_int8x16 *)aq);
+                            AE_LA8X8X2_IP(daq[2], daq[3], align_aqs, (ae_int8x16 *)aq);
+
+                            AE_MUL8Q8X8(d0, d1, dwq0[0], dwq1[0], dwq2[0], dwq3[0], daq[0]);
+                            AE_MULA8Q8X8(d0, d1, dwq0[1], dwq1[1], dwq2[1], dwq3[1], daq[1]);
+                            AE_MULA8Q8X8(d0, d1, dwq0[2], dwq1[2], dwq2[2], dwq3[2], daq[2]);
+                            AE_MULA8Q8X8(d0, d1, dwq0[3], dwq1[3], dwq2[3], dwq3[3], daq[3]);
+
+                            ae_int32x2 tmp16_0, tmp16_1;
+                            AE_LA32X2_IP(tmp16_0, align_wqs, (ae_int32x2 *)pwsf32);
+                            AE_LA32X2_IP(tmp16_1, align_wqs, (ae_int32x2 *)pwsf32);
+
+                            xtfloatx2 wqs01 = AE_MOVXTFLOATX2_FROMINT32X2(tmp16_0);
+                            xtfloatx2 wqs23 = AE_MOVXTFLOATX2_FROMINT32X2(tmp16_1);
+
+                            xtfloatx2 aqsf = CVTSF16_H(AE_MOVHALFX4_FROMF16X4(AE_SEL16I(tmp16, tmp16, 9)));
+                            xtfloatx2 tmpf01 = MUL_SX2(aqsf, wqs01);
+                            xtfloatx2 tmpf23 = MUL_SX2(aqsf, wqs23);
+
+                            acc1_f01 = FLOAT_SX2(d0, 0);
+                            acc1_f23 = FLOAT_SX2(d1, 0);
+
+#if defined(HIFI5S_NO_FMA_ACCUM)
+                            /* Non-fused equivalent of MADD_SX2: separate MUL then ADD
+                             * (2 roundings, matching the scalar reference's acc * (ws*as)
+                             * followed by a separate += instead of 1 fused rounding). */
+                            sumf01 = ADD_SX2(sumf01, MUL_SX2(acc1_f01, tmpf01));
+                            sumf23 = ADD_SX2(sumf23, MUL_SX2(acc1_f23, tmpf23));
+#else
+                            MADD_SX2(sumf01, acc1_f01, tmpf01);
+                            MADD_SX2(sumf23, acc1_f23, tmpf23);
+#endif
+                        }
+                        AE_S32X2_IP(AE_MOVINT32X2_FROMXTFLOATX2(sumf01), (ae_int32x2 *)pout, 8);
+                        AE_S32X2_IP(AE_MOVINT32X2_FROMXTFLOATX2(sumf23), (ae_int32x2 *)pout, 8);
+                    }
+
+                    for (; ir0 < loopcnt; ir0++) {
+                        xtfloat *pws     = (xtfloat*)(w_scales + ((size_t)(ir0+0) * nb_blocks));
+
+                        ae_int8x16 * wq0 = (ae_int8x16 *)(w_quants + ((size_t)(ir0+0) * nb_blocks) * QK8_0);
+                        ae_valignx2 align_wqs0 = AE_LA128_PP((ae_int8x16 *)wq0);
+                        xtfloatx2 sumf = 0.0f;
+                        xthalf *aq = (xthalf *)y;
+                        for (int ib = 0; ib < nb_blocks; ib++) {
+                            ae_int64 d0, d1, d;
+                            ae_int8x8 daq[4], dwq0[4];
+                            xthalfx4 aqs, wqs;
+                            ae_int16x4 tmp16;
+                            AE_L16_IP(tmp16, (ae_int16 *)aq, 2);
+                            aqs = AE_MOVHALFX4_FROMF16X4(tmp16);
+
+                            ae_valignx2 align_aqs = AE_LA128_PP((ae_int8x16 *)aq);
+                            AE_LA8X8X2_IP(daq[0], daq[1], align_aqs, (ae_int8x16 *)aq);
+                            AE_LA8X8X2_IP(daq[2], daq[3], align_aqs, (ae_int8x16 *)aq);
+
+                            AE_LA8X8X2_IP(dwq0[0], dwq0[1], align_wqs0, (ae_int8x16 *)wq0);
+                            AE_LA8X8X2_IP(dwq0[2], dwq0[3], align_wqs0, (ae_int8x16 *)wq0);
+
+                            AE_MULZAAAA2Q8(d0, d1, daq[0], dwq0[0]);
+                            AE_MULAAAA2Q8(d0, d1, daq[1], dwq0[1]);
+                            AE_MULAAAA2Q8(d0, d1, daq[2], dwq0[2]);
+                            AE_MULAAAA2Q8(d0, d1, daq[3], dwq0[3]);
+                            d = AE_ADD64(d0, d1);
+                            xtfloatx2 acc1_f = FLOAT_SX2(AE_MOVINT32X2_FROMINT64(d), 0);
+
+                            ae_int32x2 tmp16_0;
+                            AE_L32_IP(tmp16_0, (ae_int32 *)pws, 4);
+                            xtfloatx2 ws = AE_MOVXTFLOATX2_FROMINT32X2(tmp16_0);
+
+                            xtfloatx2 as = CVTSF16_L(aqs);
+
+                            xtfloatx2 tmpf = MUL_SX2(as, ws);
+#if defined(HIFI5S_NO_FMA_ACCUM)
+                            sumf = ADD_SX2(sumf, MUL_SX2(acc1_f, tmpf));
+#else
+                            MADD_SX2(sumf, acc1_f, tmpf);
+#endif
+                        }
+                        AE_S32_L_IP(AE_MOVINT32X2_FROMXTFLOATX2(sumf), (ae_int32 *)pout, 4);
+                    }
+            }
+#endif
+                memcpy(&dst_col[iir0], tmp, memcpy_size);
+            }
+        }
+    }
+}
+#endif
+#if defined(HIFI5S_OPT)
+static inline void ggml_compute_forward_mul_mat_one_chunk_q8(
+    const struct ggml_compute_params * params,
+    struct ggml_tensor * dst,
+    const enum ggml_type vec_dot_type,
+    const int num_rows_per_vec_dot,
+    const int ir0_start,
+    const int ir0_end,
+    const int ir1_start,
+    const int ir1_end) {
+
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const bool src1_cont = ggml_is_contiguous(src1);
+
+    // broadcast factors
+    const int r2 = ne12 / ne02;
+    const int r3 = ne13 / ne03;
+
+    // threads with no work simply yield (not sure if it helps)
+    if (ir0_start >= ir0_end || ir1_start >= ir1_end) {
+        return;
+    }
+
+    bool wdata_is_src1 = src1->type == vec_dot_type;
+    const void * wdata = wdata_is_src1 ? src1->data : params->wdata;
+    const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+
+    assert(ne12 % ne02 == 0);
+    assert(ne13 % ne03 == 0);
+
+    // block-tiling attempt
+    const int blck_0 = 16;
+    const int blck_1 = 16;
+
+    const size_t src1_col_stride = src1_cont || !wdata_is_src1 ? row_size : nb11;
+
+    // attempt to reduce false-sharing (does not seem to make a difference)
+    // 16 * 2, accounting for mmla kernels
+    float tmp[32] __attribute__((aligned(16)));
+    const int nb_blocks  = ne00 / QK8_0;
+
+    int ne12ne1 = (ne12 * ne1);
+    float byr3 = 1.0f / r3;
+    float byr2 = 1.0f / r2;
+    int nb1bynb0 = nb1/nb0;
+    float byne12ne1 = 1.0f / (ne12 * ne1);
+    float byne1 = 1.0f / ne1;
+
+    for (int iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
+        for (int iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+            for (int ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += 1) {
+                const int i13 = (ir1 * byne12ne1); /// (ne12ne1));
+                const int i12 = (ir1 - i13 * ne12ne1) * byne1; /// ne1;
+                const int i11 = (ir1 - i13 * ne12ne1 - i12 * ne1);
+
+                // broadcast src0 into src1
+                const int i03 = i13 * byr3; /// r3;
+                const int i02 = i12 * byr2; /// r2;
+
+                //const int i1 = i11;
+                //const int i2 = i12;
+                //const int i3 = i13;
+
+                const char * src0_row = (const char*)src0->data + (0 + i02 * nb02 + i03 * nb03);
+
+                // desc: when src1 is not a contiguous memory block we have to calculate the offset using the strides
+                //       if it is, then we have either copied the data to params->wdata and made it contiguous or we are using
+                //       the original src1 data pointer, so we should index using the indices directly
+                // TODO: this is a bit of a hack, we should probably have a better way to handle this
+                const char * src1_col = (const char*)wdata +
+                    (src1_cont || !wdata_is_src1 /*src1->type != vec_dot_type*/
+                        ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                        : (i11 * nb11 + i12 * nb12 + i13 * nb13));
+                float * dst_col = (float*)((char*)dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
+
+                int loopcnt = ((iir0 + blck_0) < ir0_end) ? (iir0 + blck_0) : ir0_end;
+       		    int memcpy_size = (MIN(iir0 + blck_0, ir0_end) - iir0) * sizeof(float);
+                {
+                    xtfloat *pout = tmp;
+                    int ir0, ib;
+                    for (ir0 = iir0; ir0 <= loopcnt-4; ir0 += 4)
+                    {
+                        xtfloatx2 sumf01 = 0.0f;
+                        xtfloatx2 sumf23 = 0.0f;
+
+                        int sumi;
+                        xthalf *wq0 = (xthalf *)(src0_row + (ir0+0) * nb01);
+                        xthalf *wq1 = (xthalf *)(src0_row + (ir0+1) * nb01);
+                        xthalf *wq2 = (xthalf *)(src0_row + (ir0+2) * nb01);
+                        xthalf *wq3 = (xthalf *)(src0_row + (ir0+3) * nb01);
+                        xthalf *aq = (xthalf *)src1_col;
+                        ae_int32x2 d0, d1;
+                        ae_valignx2 align_aqs, align_wqs0, align_wqs1, align_wqs2, align_wqs3;
+                        xthalfx4 aqs, wqs0, wqs1, wqs2, wqs3;
+                        ae_int16x4 tmp16, tmp16_0, tmp16_1, tmp16_2, tmp16_3, tmp;
+                        xtfloat out1;
+                        //#pragma nounroll
+                        
+                            align_wqs0 = AE_LA128_PP((ae_int8x16 *)wq0);
+                            align_wqs1 = AE_LA128_PP((ae_int8x16 *)wq1);
+                            align_wqs2 = AE_LA128_PP((ae_int8x16 *)wq2);
+                            align_wqs3 = AE_LA128_PP((ae_int8x16 *)wq3);
+                            align_aqs = AE_LA128_PP((ae_int8x16 *)aq);
+                        for (ib=0; ib < nb_blocks; ib++) {
+                            ae_int8x8 daq[4], dwq0[4], dwq1[4], dwq2[4], dwq3[4];
+                            xtfloatx2 acc1_f01, acc1_f23;
+
+                            AE_LAV16X4X2_XP(tmp16_0, tmp, align_wqs0, (ae_int16 *)wq0, 2);
+                            AE_LAV16X4X2_XP(tmp16_1, tmp, align_wqs1, (ae_int16 *)wq1, 2);
+                            AE_LAV16X4X2_XP(tmp16_2, tmp, align_wqs2, (ae_int16 *)wq2, 2);
+                            AE_LAV16X4X2_XP(tmp16_3, tmp, align_wqs3, (ae_int16 *)wq3, 2);
+
+                            AE_LAV16X4X2_XP(tmp16, tmp, align_aqs, (ae_int16 *)aq, 2);
+                            //aqs = AE_MOVHALFX4_FROMF16X4(tmp16);
+
+                            xtfloatx2 wqs01 = CVTSF16_H(AE_MOVHALFX4_FROMF16X4(AE_SEL16I(tmp16_0, tmp16_1, 9)));
+                            xtfloatx2 wqs23 = CVTSF16_H(AE_MOVHALFX4_FROMF16X4(AE_SEL16I(tmp16_2, tmp16_3, 9)));
+                            xtfloatx2 aqsf = CVTSF16_H(AE_MOVHALFX4_FROMF16X4(AE_SEL16I(tmp16, tmp16, 9)));
+                            xtfloatx2 tmpf01 = MUL_SX2(aqsf, wqs01);
+                            xtfloatx2 tmpf23 = MUL_SX2(aqsf, wqs23);
+
+                            AE_LA8X8X2_IP(dwq0[0], dwq0[1], align_wqs0, (ae_int8x16 *)wq0);
+                            AE_LA8X8X2_IP(dwq0[2], dwq0[3], align_wqs0, (ae_int8x16 *)wq0);
+                            AE_LA8X8X2_IP(dwq1[0], dwq1[1], align_wqs1, (ae_int8x16 *)wq1);
+                            AE_LA8X8X2_IP(dwq1[2], dwq1[3], align_wqs1, (ae_int8x16 *)wq1);
+                            AE_LA8X8X2_IP(dwq2[0], dwq2[1], align_wqs2, (ae_int8x16 *)wq2);
+                            AE_LA8X8X2_IP(dwq2[2], dwq2[3], align_wqs2, (ae_int8x16 *)wq2);
+                            AE_LA8X8X2_IP(dwq3[0], dwq3[1], align_wqs3, (ae_int8x16 *)wq3);
+                            AE_LA8X8X2_IP(dwq3[2], dwq3[3], align_wqs3, (ae_int8x16 *)wq3);
+
+
+                            AE_LA8X8X2_IP(daq[0], daq[1], align_aqs, (ae_int8x16 *)aq);
+                            AE_LA8X8X2_IP(daq[2], daq[3], align_aqs, (ae_int8x16 *)aq);
+
+                            AE_MUL8Q8X8(d0, d1, dwq0[0], dwq1[0], dwq2[0], dwq3[0], daq[0]);
+                            AE_MULA8Q8X8(d0, d1, dwq0[1], dwq1[1], dwq2[1], dwq3[1], daq[1]);
+                            AE_MULA8Q8X8(d0, d1, dwq0[2], dwq1[2], dwq2[2], dwq3[2], daq[2]);
+                            AE_MULA8Q8X8(d0, d1, dwq0[3], dwq1[3], dwq2[3], dwq3[3], daq[3]);
+
+                            acc1_f01 = FLOAT_SX2(d0, 0);
+                            acc1_f23 = FLOAT_SX2(d1, 0);
+
+#if defined(HIFI5S_NO_FMA_ACCUM)
+                            sumf01 = ADD_SX2(sumf01, MUL_SX2(acc1_f01, tmpf01));
+                            sumf23 = ADD_SX2(sumf23, MUL_SX2(acc1_f23, tmpf23));
+#else
+                            MADD_SX2(sumf01, acc1_f01, tmpf01);
+                            MADD_SX2(sumf23, acc1_f23, tmpf23);
+#endif
+                        }
+                        AE_S32X2_IP(AE_MOVINT32X2_FROMXTFLOATX2(sumf01), (ae_int32x2 *)pout, 8);
+                        AE_S32X2_IP(AE_MOVINT32X2_FROMXTFLOATX2(sumf23), (ae_int32x2 *)pout, 8);
+                    }
+                    for (; ir0 < loopcnt; ir0 += 1)
+                    {
+                        xtfloatx2 sumf = 0.0f;
+                        int sumi;
+                        xthalf *wq = (xthalf *)(src0_row + ir0 * nb01);
+                        xthalf *aq = (xthalf *)src1_col;
+                        ae_int64 acc1, acc2, acc;
+                        ae_valignx2 align_xqs, align_yqs;
+                        xthalfx4 aqs, wqs;
+                        ae_int16x4 tmp16, tmp16_0;
+                        xtfloat out1;
+                        //#pragma nounroll
+                        for (ib=0; ib < nb_blocks; ib++) {
+                            ae_int8x8 daq[4], dwq0[4];
+
+                            AE_L16_IP(tmp16_0, (ae_int16 *)wq, 2);
+                            wqs = AE_MOVHALFX4_FROMF16X4(tmp16_0);
+                            AE_L16_IP(tmp16, (ae_int16 *)aq, 2);
+                            aqs = AE_MOVHALFX4_FROMF16X4(tmp16);
+
+                            align_xqs = AE_LA128_PP((ae_int8x16 *)wq);
+                            align_yqs = AE_LA128_PP((ae_int8x16 *)aq);
+                            AE_LA8X8X2_IP(dwq0[0], dwq0[1], align_xqs, (ae_int8x16 *)wq);
+                            AE_LA8X8X2_IP(dwq0[2], dwq0[3], align_xqs, (ae_int8x16 *)wq);
+                            AE_LA8X8X2_IP(daq[0], daq[1], align_yqs, (ae_int8x16 *)aq);
+                            AE_LA8X8X2_IP(daq[2], daq[3], align_yqs, (ae_int8x16 *)aq);
+
+                            xtfloatx2 as = CVTSF16_L(aqs);
+                            xtfloatx2 ws = CVTSF16_L(wqs);
+                            xtfloatx2 tmpf = MUL_SX2(as, ws);
+
+                            AE_MULZAAAA2Q8(acc1, acc2, dwq0[0], daq[0]);
+                            AE_MULAAAA2Q8(acc1, acc2, dwq0[1], daq[1]);
+                            AE_MULAAAA2Q8(acc1, acc2, dwq0[2], daq[2]);
+                            AE_MULAAAA2Q8(acc1, acc2, dwq0[3], daq[3]);
+                            acc = AE_ADD64(acc1, acc2);
+                            xtfloatx2 acc1_f = FLOAT_SX2(AE_MOVINT32X2_FROMINT64(acc), 0);
+#if defined(HIFI5S_NO_FMA_ACCUM)
+                            sumf = ADD_SX2(sumf, MUL_SX2(acc1_f, tmpf));
+#else
+                            MADD_SX2(sumf, acc1_f, tmpf);
+#endif
+                        }
+                        AE_S32_L_IP(AE_MOVINT32X2_FROMXTFLOATX2(sumf), (ae_int32 *)pout, 4);
+                    }
+                }
+
+                memcpy(&dst_col[iir0], tmp, memcpy_size);
+            }
+        }
+    }
+}
+#elif defined(HIFIIQ_OPT)
+
+#define Q8NR_ABLK ((int)sizeof(block_q8_0))      /* 34 */
+#define Q8NR_SCALE(q) AE_LSNXF16_I((const xb_f16 *)(q), -2)
+#if defined(HIFI5S_NO_FMA_ACCUM)
+#define Q8NR_ACC(sumf, f, s) ((sumf) = AE_ADDN_2XF32((sumf), AE_MULN_2XF32((f), (s))))
+#else
+#define Q8NR_ACC(sumf, f, s) AE_MULAN_2XF32((sumf), (f), (s))
+#endif
+
+/* nrows (1..16) rows of one dst column -> out[0 .. nrows-1] ; rows x0 + r*nb01 */
+static inline void ggml_q8nr_rows_iq(const char * x0, size_t nb01,
+                                     const block_q8_0 * y, int nb_blocks,
+                                     int nrows, float * out)
+{
+    const vbool2N vb = AE_LTRS2N(32);
+    const xb_vec2Nx8 vzero = AE_ZERO2NX8();
+    /* zero biases for the int8 matrix inputs, all lanes valid */
+    AE_MOVZBV((xb_vecNx16)0);
+    AE_MOVZBIASCV(vzero);
+    AE_MOVVALIDVB(vb);
+
+    valign vo = AE_ZALIGN();
+    xb_vecN_2xf32 * pO = (xb_vecN_2xf32 *)out;
+    int ir = 0;
+
+    /* ---- 8 rows per iteration: 8 weight loads + 1 activation load + 4 x AE_MMMA8A8QA1X8X8HT per block ---- */
+    for (; ir <= nrows - 8; ir += 8) {
+        const char * r0 = x0 + (size_t)(ir + 0) * nb01;
+        const xb_vec2Nx8 * q0 = (const xb_vec2Nx8 *)(r0 + 2);
+        const xb_vec2Nx8 * q1 = (const xb_vec2Nx8 *)(x0 + (size_t)(ir + 1) * nb01 + 2);
+        const xb_vec2Nx8 * q2 = (const xb_vec2Nx8 *)(x0 + (size_t)(ir + 2) * nb01 + 2);
+        const xb_vec2Nx8 * q3 = (const xb_vec2Nx8 *)(x0 + (size_t)(ir + 3) * nb01 + 2);
+        const xb_vec2Nx8 * q4 = (const xb_vec2Nx8 *)(x0 + (size_t)(ir + 4) * nb01 + 2);
+        const xb_vec2Nx8 * q5 = (const xb_vec2Nx8 *)(x0 + (size_t)(ir + 5) * nb01 + 2);
+        const xb_vec2Nx8 * q6 = (const xb_vec2Nx8 *)(x0 + (size_t)(ir + 6) * nb01 + 2);
+        const xb_vec2Nx8 * q7 = (const xb_vec2Nx8 *)(x0 + (size_t)(ir + 7) * nb01 + 2);
+        const char * p_act = (const char *)&y[0].d;
+
+        xb_vecN_2xf32 sumf = AE_ZERON_2XF32();
+        for (int ib = 0; ib < nb_blocks; ib++) {
+            xb_vec2Nx8 m0, m1, m2, m3, m4, m5, m6, m7, va;
+            xb_f16 ash;
+
+            /* scales first: they sit 2 bytes before the quants the loads below are about to advance */
+            const xb_f16 s0 = Q8NR_SCALE(q0), s1 = Q8NR_SCALE(q1), s2 = Q8NR_SCALE(q2), s3 = Q8NR_SCALE(q3);
+            const xb_f16 s4 = Q8NR_SCALE(q4), s5 = Q8NR_SCALE(q5), s6 = Q8NR_SCALE(q6), s7 = Q8NR_SCALE(q7);
+
+            AE_L2U2NX8_XP(m0, q0, Q8NR_ABLK);
+            AE_L2U2NX8_XP(m1, q1, Q8NR_ABLK);
+            AE_L2U2NX8_XP(m2, q2, Q8NR_ABLK);
+            AE_L2U2NX8_XP(m3, q3, Q8NR_ABLK);
+            AE_L2U2NX8_XP(m4, q4, Q8NR_ABLK);
+            AE_L2U2NX8_XP(m5, q5, Q8NR_ABLK);
+            AE_L2U2NX8_XP(m6, q6, Q8NR_ABLK);
+            AE_L2U2NX8_XP(m7, q7, Q8NR_ABLK);
+
+            AE_LSNXF16_XP(ash, (xb_f16 *)p_act, 2);                  /* activation scale, then its 32 quants */
+            AE_L2U2NX8_XP(va, (xb_vec2Nx8 *)p_act, QK8_0);
+
+            /* 8 rows -> 2 x (4 rows x 32 B): each output vector = one 8-byte chunk of 4 rows */
+            AE_INTL64QM2NX8(m3, m2, m1, m0, m3, m2, m1, m0, vb, 0);
+            AE_INTL64QM2NX8(m7, m6, m5, m4, m7, m6, m5, m4, vb, 0);
+
+            xb_vec2Nx32w acc = AE_ZERO2NX32W();
+            AE_MMMA8A8QA1X8X8HT(acc, va, m4, m0, vb, 0);              /* vr = rows 0-3 tile, vs = rows 4-7 tile */
+            AE_MMMA8A8QA1X8X8HT(acc, va, m5, m1, vb, 1);
+            AE_MMMA8A8QA1X8X8HT(acc, va, m6, m2, vb, 2);
+            AE_MMMA8A8QA1X8X8HT(acc, va, m7, m3, vb, 3);
+
+            /* pack the 8 fp16 scales: lane k = row k */
+            xb_vecNxf16 sv = AE_MOVNXF16_FROMNX16((xb_vecNx16)0);
+            sv = AE_SELNXF16I(AE_MOVNXF16_FROMF16(s0), sv, 3);
+            sv = AE_SELNXF16I(AE_MOVNXF16_FROMF16(s1), sv, 3);
+            sv = AE_SELNXF16I(AE_MOVNXF16_FROMF16(s2), sv, 3);
+            sv = AE_SELNXF16I(AE_MOVNXF16_FROMF16(s3), sv, 3);
+            sv = AE_SELNXF16I(AE_MOVNXF16_FROMF16(s4), sv, 3);
+            sv = AE_SELNXF16I(AE_MOVNXF16_FROMF16(s5), sv, 3);
+            sv = AE_SELNXF16I(AE_MOVNXF16_FROMF16(s6), sv, 3);
+            sv = AE_SELNXF16I(AE_MOVNXF16_FROMF16(s7), sv, 3);
+            const xb_vecN_2xf32 wsv = AE_CVTF32NXF16_0(sv);
+
+            xb_vecN_2x32v lo, hi;
+            AE_MOV2VWL(hi, lo, acc);
+            const xb_vecN_2xf32 accf = AE_FLOATN_2X32(AE_ADDN_2X32(hi, lo), 0);                 /* lanes 0-7 = acc0..acc7 */
+            const xb_vecN_2xf32 as   = AE_REPN_2XF32(AE_MOVN_2XF32_FROMF32(AE_CVTF32F16(ash)), 0);
+            const xb_vecN_2xf32 tmpf = AE_MULN_2XF32(wsv, as);                                  /* ws * as */
+            Q8NR_ACC(sumf, accf, tmpf);
+        }
+        AE_SAVN_2XF32_XP(sumf, vo, pO, 8 * (int)sizeof(float));
+    }
+
+    /* ---- remainder: 4 rows per iteration (vs operand = zero) ---- */
+    for (; ir <= nrows - 4; ir += 4) {
+        const xb_vec2Nx8 * q0 = (const xb_vec2Nx8 *)(x0 + (size_t)(ir + 0) * nb01 + 2);
+        const xb_vec2Nx8 * q1 = (const xb_vec2Nx8 *)(x0 + (size_t)(ir + 1) * nb01 + 2);
+        const xb_vec2Nx8 * q2 = (const xb_vec2Nx8 *)(x0 + (size_t)(ir + 2) * nb01 + 2);
+        const xb_vec2Nx8 * q3 = (const xb_vec2Nx8 *)(x0 + (size_t)(ir + 3) * nb01 + 2);
+        const char * p_act = (const char *)&y[0].d;
+
+        xb_vecN_2xf32 sumf = AE_ZERON_2XF32();
+        for (int ib = 0; ib < nb_blocks; ib++) {
+            xb_vec2Nx8 m0, m1, m2, m3, va;
+            xb_f16 ash;
+
+            const xb_f16 s0 = Q8NR_SCALE(q0), s1 = Q8NR_SCALE(q1), s2 = Q8NR_SCALE(q2), s3 = Q8NR_SCALE(q3);
+            AE_L2U2NX8_XP(m0, q0, Q8NR_ABLK);
+            AE_L2U2NX8_XP(m1, q1, Q8NR_ABLK);
+            AE_L2U2NX8_XP(m2, q2, Q8NR_ABLK);
+            AE_L2U2NX8_XP(m3, q3, Q8NR_ABLK);
+            AE_LSNXF16_XP(ash, (xb_f16 *)p_act, 2);
+            AE_L2U2NX8_XP(va, (xb_vec2Nx8 *)p_act, QK8_0);
+
+            AE_INTL64QM2NX8(m3, m2, m1, m0, m3, m2, m1, m0, vb, 0);
+            xb_vec2Nx32w acc = AE_ZERO2NX32W();
+            AE_MMMA8A8QA1X8X8HT(acc, va, vzero, m0, vb, 0);
+            AE_MMMA8A8QA1X8X8HT(acc, va, vzero, m1, vb, 1);
+            AE_MMMA8A8QA1X8X8HT(acc, va, vzero, m2, vb, 2);
+            AE_MMMA8A8QA1X8X8HT(acc, va, vzero, m3, vb, 3);
+
+            xb_vecNxf16 sv = AE_MOVNXF16_FROMNX16((xb_vecNx16)0);
+            sv = AE_SELNXF16I(AE_MOVNXF16_FROMF16(s0), sv, 3);
+            sv = AE_SELNXF16I(AE_MOVNXF16_FROMF16(s1), sv, 3);
+            sv = AE_SELNXF16I(AE_MOVNXF16_FROMF16(s2), sv, 3);
+            sv = AE_SELNXF16I(AE_MOVNXF16_FROMF16(s3), sv, 3);
+            sv = AE_SELNXF16I(sv, sv, 10);                                  /* rotate 8 lanes: the 4 scales -> output lanes 0..3 */
+            const xb_vecN_2xf32 wsv = AE_CVTF32NXF16_0(sv);
+
+            xb_vecN_2x32v lo, hi;
+            AE_MOV2VWL(hi, lo, acc);
+            const xb_vecN_2xf32 accf = AE_FLOATN_2X32(AE_ADDN_2X32(hi, lo), 0);                 /* lanes 0-3 = acc0..acc3 */
+            const xb_vecN_2xf32 as   = AE_REPN_2XF32(AE_MOVN_2XF32_FROMF32(AE_CVTF32F16(ash)), 0);
+            const xb_vecN_2xf32 tmpf = AE_MULN_2XF32(wsv, as);
+            Q8NR_ACC(sumf, accf, tmpf);
+        }
+        AE_SAVN_2XF32_XP(sumf, vo, pO, 4 * (int)sizeof(float));
+    }
+
+    /* ---- tail: remaining 1-3 rows, one at a time (row in the lane-0 slot, other slots zero) ---- */
+    for (; ir < nrows; ir++) {
+        const xb_vec2Nx8 * q0 = (const xb_vec2Nx8 *)(x0 + (size_t)ir * nb01 + 2);
+        const char * p_act = (const char *)&y[0].d;
+
+        xb_vecN_2xf32 sumf = AE_ZERON_2XF32();
+        for (int ib = 0; ib < nb_blocks; ib++) {
+            xb_vec2Nx8 m0, m1, m2, m3, va;
+            xb_f16 ash;
+
+            const xb_f16 s0 = Q8NR_SCALE(q0);
+            AE_L2U2NX8_XP(m0, q0, Q8NR_ABLK);
+            AE_LSNXF16_XP(ash, (xb_f16 *)p_act, 2);
+            AE_L2U2NX8_XP(va, (xb_vec2Nx8 *)p_act, QK8_0);
+
+            AE_INTL64QM2NX8(m3, m2, m1, m0, vzero, vzero, vzero, m0, vb, 0);
+            xb_vec2Nx32w acc = AE_ZERO2NX32W();
+            AE_MMMA8A8QA1X8X8HT(acc, va, vzero, m0, vb, 0);
+            AE_MMMA8A8QA1X8X8HT(acc, va, vzero, m1, vb, 1);
+            AE_MMMA8A8QA1X8X8HT(acc, va, vzero, m2, vb, 2);
+            AE_MMMA8A8QA1X8X8HT(acc, va, vzero, m3, vb, 3);
+
+            xb_vecN_2x32v lo, hi;
+            AE_MOV2VWL(hi, lo, acc);
+            const xb_vecN_2xf32 accf = AE_FLOATN_2X32(AE_ADDN_2X32(hi, lo), 0);                 /* lane 0 = acc0 */
+            const xb_vecN_2xf32 wsv  = AE_MOVN_2XF32_FROMF32(AE_CVTF32F16(s0));
+            const xb_vecN_2xf32 as   = AE_MOVN_2XF32_FROMF32(AE_CVTF32F16(ash));
+            const xb_vecN_2xf32 tmpf = AE_MULN_2XF32(wsv, as);
+            Q8NR_ACC(sumf, accf, tmpf);
+        }
+        AE_SAVN_2XF32_XP(sumf, vo, pO, (int)sizeof(float));
+    }
+    AE_SAN_2XF32POS_FP(vo, pO);      /* flush the aligning store before out[] is read */
+}
+
+static inline void ggml_compute_forward_mul_mat_one_chunk_q8(
+    const struct ggml_compute_params * params,
+    struct ggml_tensor * dst,
+    const enum ggml_type vec_dot_type,
+    const int num_rows_per_vec_dot,
+    const int ir0_start,
+    const int ir0_end,
+    const int ir1_start,
+    const int ir1_end) {
+
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const bool src1_cont = ggml_is_contiguous(src1);
+
+    // broadcast factors
+    const int64_t r2 = ne12 / ne02;
+    const int64_t r3 = ne13 / ne03;
+
+    // threads with no work simply yield
+    if (ir0_start >= ir0_end || ir1_start >= ir1_end) {
+        return;
+    }
+
+    const bool wdata_is_src1 = src1->type == vec_dot_type;
+    const void * wdata = wdata_is_src1 ? src1->data : params->wdata;
+    const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+
+    assert(ne12 % ne02 == 0);
+    assert(ne13 % ne03 == 0);
+
+    // block-tiling
+    const int blck_0 = 16;
+    const int blck_1 = 16;
+
+    // attempt to reduce false-sharing: results are staged in tmp[] and copied out
+    float tmp[32] __attribute__((aligned(16)));
+    const int nb_blocks = (int)(ne00 / QK8_0);
+    const int64_t ne12ne1 = ne12 * ne1;
+
+    GGML_UNUSED(num_rows_per_vec_dot);
+
+    for (int iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
+        for (int iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
+            const int nrows = MIN(iir0 + blck_0, ir0_end) - iir0;
+            const int memcpy_size = nrows * (int)sizeof(float);
+
+            for (int ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += 1) {
+                const int64_t i13 = ir1 / ne12ne1;
+                const int64_t i12 = (ir1 - i13 * ne12ne1) / ne1;
+                const int64_t i11 = (ir1 - i13 * ne12ne1 - i12 * ne1);
+
+                // broadcast src0 into src1
+                const int64_t i03 = i13 / r3;
+                const int64_t i02 = i12 / r2;
+
+                const char * src0_row = (const char *)src0->data + (i02 * nb02 + i03 * nb03);
+
+                // src1 not contiguous and used in place -> use its strides; otherwise packed rows
+                const char * src1_col = (const char *)wdata +
+                    (src1_cont || !wdata_is_src1
+                        ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                        : (i11 * nb11 + i12 * nb12 + i13 * nb13));
+                float * dst_col = (float *)((char *)dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
+
+                ggml_q8nr_rows_iq(src0_row + (size_t)iir0 * nb01, nb01,
+                                  (const block_q8_0 *)src1_col, nb_blocks, nrows, tmp);
+
+                memcpy(&dst_col[iir0], tmp, memcpy_size);
+            }
+        }
+    }
+}
+/* <<< Q8NR_IQ_END */
+#endif
+
 static void ggml_compute_forward_mul_mat_one_chunk(
     const struct ggml_compute_params * params,
     struct ggml_tensor * dst,
@@ -7520,8 +8655,6 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     // broadcast factors
     const int64_t r2 = ne12 / ne02;
     const int64_t r3 = ne13 / ne03;
-
-    //printf("ir0_start = %6lld, ir0_end = %6lld, ir1_start = %6lld, ir1_end = %6lld\n", ir0_start, ir0_end, ir1_start, ir1_end);
 
     // threads with no work simply yield (not sure if it helps)
     if (ir0_start >= ir0_end || ir1_start >= ir1_end) {
@@ -7571,10 +8704,6 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                         : (i11 * nb11 + i12 * nb12 + i13 * nb13));
                 float * dst_col = (float*)((char*)dst->data + (i1 * nb1 + i2 * nb2 + i3 * nb3));
 
-                //for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
-                //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
-                //}
-
                 for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += num_rows_per_vec_dot) {
                     vec_dot(ne00, &tmp[ir0 - iir0], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                 }
@@ -7586,9 +8715,6 @@ static void ggml_compute_forward_mul_mat_one_chunk(
         }
     }
 }
-#endif
-
-#if !defined(HIFI5S_OPT)
 static void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -7631,7 +8757,9 @@ static void ggml_compute_forward_mul_mat(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
-    if (src1_cont) {
+    // Skip repacked tensors � their layout is split [scales][quants] and
+    // cannot be interpreted as standard block_q8_0.
+    if (src1_cont && src0->extra != HIFI_REPACKED) {
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(ne01, ne11, ne00/ggml_blck_size(src0->type),
@@ -7680,7 +8808,9 @@ UseGgmlGemm1:;
     ggml_barrier(params->threadpool);
 
 #if GGML_USE_LLAMAFILE
-    if (src1->type != vec_dot_type) {
+    // Skip repacked tensors � their layout is split [scales][quants] and
+    // cannot be interpreted as standard block_q8_0.
+    if (src1->type != vec_dot_type && src0->extra != HIFI_REPACKED) {
         const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
@@ -7758,6 +8888,18 @@ UseGgmlGemm2:;
             num_rows_per_vec_dot = 1;
         }
 
+#if defined(HIFI_REPACK)
+        if (src0->type == GGML_TYPE_Q8_0 && src0->extra == HIFI_REPACKED)
+            ggml_compute_forward_mul_mat_one_chunk_q8_repack(params, dst, ir0_start, ir0_end, ir1_start, ir1_end);
+#if defined(HIFI5S_OPT)
+        else if(src0->type==GGML_TYPE_Q8_0) //this value is always 1 && num_rows_per_vec_dot == 1)
+            ggml_compute_forward_mul_mat_one_chunk_q8(params, dst, vec_dot_type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
+#elif defined(HIFIIQ_OPT)
+        else if (src0->type == GGML_TYPE_Q8_0 && vec_dot_type == GGML_TYPE_Q8_0)   /* non-repacked Q8_0 weights */
+            ggml_compute_forward_mul_mat_one_chunk_q8(params, dst, vec_dot_type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
+#endif
+        else
+#endif
         ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
 
         if (nth >= nchunk0 * nchunk1) {
@@ -7767,615 +8909,7 @@ UseGgmlGemm2:;
         current_chunk = atomic_fetch_add_explicit(&params->threadpool->current_chunk, 1, memory_order_relaxed);
     }
 }
-#endif
 
-#if defined(HIFI5S_OPT)
-static inline void ggml_compute_forward_mul_mat_one_chunk_q8(
-    const struct ggml_compute_params * params,
-    struct ggml_tensor * dst,
-    const enum ggml_type vec_dot_type,
-    const int num_rows_per_vec_dot,
-    const int ir0_start,
-    const int ir0_end,
-    const int ir1_start,
-    const int ir1_end) {
-
-    const struct ggml_tensor * src0 = dst->src[0];
-    const struct ggml_tensor * src1 = dst->src[1];
-
-    GGML_TENSOR_BINARY_OP_LOCALS
-
-    const bool src1_cont = ggml_is_contiguous(src1);
-
-    //ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
-    //enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
-
-    // broadcast factors
-    const int r2 = ne12 / ne02;
-    const int r3 = ne13 / ne03;
-
-    //printf("ir0_start = %6lld, ir0_end = %6lld, ir1_start = %6lld, ir1_end = %6lld\n", ir0_start, ir0_end, ir1_start, ir1_end);
-
-    // threads with no work simply yield (not sure if it helps)
-    if (ir0_start >= ir0_end || ir1_start >= ir1_end) {
-        return;
-    }
-
-    bool wdata_is_src1 = src1->type == vec_dot_type;
-    //const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
-    const void * wdata = wdata_is_src1 ? src1->data : params->wdata;
-    const size_t row_size = ggml_row_size(vec_dot_type, ne10);
-
-    assert(ne12 % ne02 == 0);
-    assert(ne13 % ne03 == 0);
-
-    // block-tiling attempt
-    const int blck_0 = 16;
-    const int blck_1 = 16;
-
-    //const size_t src1_col_stride = src1_cont || src1->type != vec_dot_type ? row_size : nb11;
-    const size_t src1_col_stride = src1_cont || !wdata_is_src1 ? row_size : nb11;
-
-    // attempt to reduce false-sharing (does not seem to make a difference)
-    // 16 * 2, accounting for mmla kernels
-    float tmp[32];
-
-    int ne12ne1 = (ne12 * ne1);
-    float byr3 = 1.0f / r3;
-    float byr2 = 1.0f / r2;
-    int nb1bynb0 = nb1/nb0;
-    float byne12ne1 = 1.0f / (ne12 * ne1);
-    float byne1 = 1.0f / ne1;
-
-    for (int iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
-        for (int iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
-            for (int ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += 1) {
-                const int i13 = (ir1 * byne12ne1); /// (ne12ne1));
-                const int i12 = (ir1 - i13 * ne12ne1) * byne1; /// ne1;
-                const int i11 = (ir1 - i13 * ne12ne1 - i12 * ne1);
-
-                // broadcast src0 into src1
-                const int i03 = i13 * byr3; /// r3;
-                const int i02 = i12 * byr2; /// r2;
-
-                //const int i1 = i11;
-                //const int i2 = i12;
-                //const int i3 = i13;
-
-                const char * src0_row = (const char*)src0->data + (0 + i02 * nb02 + i03 * nb03);
-
-                // desc: when src1 is not a contiguous memory block we have to calculate the offset using the strides
-                //       if it is, then we have either copied the data to params->wdata and made it contiguous or we are using
-                //       the original src1 data pointer, so we should index using the indices directly
-                // TODO: this is a bit of a hack, we should probably have a better way to handle this
-                const char * src1_col = (const char*)wdata +
-                    (src1_cont || !wdata_is_src1 /*src1->type != vec_dot_type*/
-                        ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
-                        : (i11 * nb11 + i12 * nb12 + i13 * nb13));
-                //float * dst_col = (float*)((char*)dst->data + (i1 * nb1 + i2 * nb2 + i3 * nb3));
-                float * dst_col = (float*)((char*)dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
-
-                //for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
-                //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
-                //}
-                //int nb1bynb0 = nb1/nb0;
-       		    int memcpy_size = (MIN(iir0 + blck_0, ir0_end) - iir0) * sizeof(float);
-                if(ne00 == 64)
-                {
-                    int ib;
-                    const block_q8_0 * restrict y = (const block_q8_0 *)src1_col;
-                    int inc =  sizeof(block_q8_0);
-                    xtfloat *pout = tmp;
-                    int loopcnt = ((iir0 + blck_0) < ir0_end) ? (iir0 + blck_0) : ir0_end;
-                    xthalf *y_d = (xthalf *)y;
-                    ae_int8x8 vec_y[8];
-                    ae_valignx2 align_yqs;
-                    xthalf inp2, inp4;
-                    xtfloat inp2_f, inp4_f;
-                    
-                    xthalf_loadip(inp2, y_d, 2);
-                    inp2_f = xthalf_rtor_xtfloat(inp2);
-                    align_yqs = AE_LA128_PP((ae_int8x16 *)y_d);
-                    AE_LA8X8X2_IP(vec_y[0], vec_y[1], align_yqs, (ae_int8x16 *)y_d);
-                    AE_LA8X8X2_IP(vec_y[2], vec_y[3], align_yqs, (ae_int8x16 *)y_d);
-                    xthalf_loadip(inp4, y_d, 2);
-                    inp4_f = xthalf_rtor_xtfloat(inp4);
-                    align_yqs = AE_LA128_PP((ae_int8x16 *)y_d);
-                    AE_LA8X8X2_IP(vec_y[4], vec_y[5], align_yqs, (ae_int8x16 *)y_d);
-                    AE_LA8X8X2_IP(vec_y[6], vec_y[7], align_yqs, (ae_int8x16 *)y_d);
-
-                    xthalf *x_d = (xthalf*)(src0_row + iir0 * nb01);
-                    for (int ir0 = iir0; ir0 < loopcnt; ir0 += 1) 
-                    {
-                        ae_int8x8 vec_x[4];
-                        ae_int64 acc1, acc2, acc;
-                        ae_valignx2 align_xqs;
-                        xthalf inp1;
-                        xtfloat sumf, out1;
-
-                        xthalf_loadip(inp1, x_d, 2);
-                        align_xqs = AE_LA128_PP((ae_int8x16 *)x_d);
-                        out1 = MUL_S(xthalf_rtor_xtfloat(inp1), inp2_f);//xthalf_rtor_xtfloat(inp2));
-
-                        AE_LA8X8X2_IP(vec_x[0], vec_x[1], align_xqs, (ae_int8x16 *)x_d);
-                        AE_LA8X8X2_IP(vec_x[2], vec_x[3], align_xqs, (ae_int8x16 *)x_d);
-
-                        AE_MULZAAAA2Q8(acc1, acc2, vec_x[0], vec_y[0]);
-                        AE_MULAAAA2Q8(acc1, acc2, vec_x[1], vec_y[1]);
-                        AE_MULAAAA2Q8(acc1, acc2, vec_x[2], vec_y[2]);
-                        AE_MULAAAA2Q8(acc1, acc2, vec_x[3], vec_y[3]);
-                        acc = AE_ADD64(acc1, acc2);
-                        xtfloatx2 tmp = ae_int32x2_rtor_xtfloatx2(AE_MOVINT32X2_FROMINT64(acc));
-                        sumf = MUL_S(AE_MOVXTFLOAT_FROMXTFLOATX2(tmp), out1);
-                        xthalf_loadip(inp1, x_d, 2);
-                        align_xqs = AE_LA128_PP((ae_int8x16 *)x_d);
-                        AE_LA8X8X2_IP(vec_x[0], vec_x[1], align_xqs, (ae_int8x16 *)x_d);
-                        AE_LA8X8X2_IP(vec_x[2], vec_x[3], align_xqs, (ae_int8x16 *)x_d);
-
-                        out1 = MUL_S(xthalf_rtor_xtfloat(inp1), inp4_f);//xthalf_rtor_xtfloat(inp4));
-                        AE_MULZAAAA2Q8(acc1, acc2, vec_x[0], vec_y[4]);
-                        AE_MULAAAA2Q8(acc1, acc2, vec_x[1], vec_y[5]);
-                        AE_MULAAAA2Q8(acc1, acc2, vec_x[2], vec_y[6]);
-                        AE_MULAAAA2Q8(acc1, acc2, vec_x[3], vec_y[7]);
-                        acc = AE_ADD64(acc1, acc2);
-                        tmp = ae_int32x2_rtor_xtfloatx2(AE_MOVINT32X2_FROMINT64(acc));
-                        MADD_S(sumf, AE_MOVXTFLOAT_FROMXTFLOATX2(tmp), out1);
-
-                        xtfloat_storexp(sumf, pout, 1*4);
-                    }
-                }
-                else
-                {
-                    int ib;
-                    //const int qk = QK8_0;
-                    const int nb = ne00>>5; //Assuming qk = 32, n / qk;
-                    const block_q8_0 * restrict y = (const block_q8_0 *)src1_col;
-                    int inc =  sizeof(block_q8_0);
-                    xtfloat *pout = tmp;
-                    for (int ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += 1)
-                    {
-                        xtfloat sumf = 0;
-                        const block_q8_0 * restrict x = (const block_q8_0 *)(src0_row + ir0 * nb01);
-                        int sumi;
-                        xthalf *x_d = (xthalf *)x;
-                        xthalf *y_d = (xthalf *)y;
-                        ae_int8x8 vec_x[4], vec_y[4];
-                        ae_int8x8 *x_qs, *y_qs;
-                        ae_int64 acc1, acc2, acc;
-                        ae_valignx2 align_xqs, align_yqs;
-                        xthalf inp1, inp2;
-                        xtfloat out1;
-                        //#pragma nounroll
-                        #pragma ymemory(y_d)
-                        for (ib=0; ib < nb; ib++) {
-                            xthalf_loadip(inp1, x_d, 2);
-                            xthalf_loadip(inp2, y_d, 2);
-                            align_xqs = AE_LA128_PP((ae_int8x16 *)x_d);
-                            align_yqs = AE_LA128_PP((ae_int8x16 *)y_d);
-                            AE_LA8X8X2_IP(vec_x[0], vec_x[1], align_xqs, (ae_int8x16 *)x_d);
-                            AE_LA8X8X2_IP(vec_y[0], vec_y[1], align_yqs, (ae_int8x16 *)y_d);
-                            AE_LA8X8X2_IP(vec_x[2], vec_x[3], align_xqs, (ae_int8x16 *)x_d);
-                            AE_LA8X8X2_IP(vec_y[2], vec_y[3], align_yqs, (ae_int8x16 *)y_d);
-
-                            out1 = MUL_S(xthalf_rtor_xtfloat(inp1), xthalf_rtor_xtfloat(inp2));
-                            AE_MULZAAAA2Q8(acc1, acc2, vec_x[0], vec_y[0]);
-                            AE_MULAAAA2Q8(acc1, acc2, vec_x[1], vec_y[1]);
-                            AE_MULAAAA2Q8(acc1, acc2, vec_x[2], vec_y[2]);
-                            AE_MULAAAA2Q8(acc1, acc2, vec_x[3], vec_y[3]);
-                            acc = AE_ADD64(acc1, acc2);
-                            xtfloatx2 tmp = ae_int32x2_rtor_xtfloatx2(AE_MOVINT32X2_FROMINT64(acc));
-                            MADD_S(sumf, xtfloatx2_rtor_xtfloat(tmp), out1);
-                        }
-                    xtfloat_storexp(sumf, pout, 1*4);
-                    }
-                }
-
-                //for (int cn = 0; cn < 1; ++cn) {
-                    memcpy(&dst_col[iir0], tmp, memcpy_size);
-                //}
-            }
-        }
-    }
-}
-
-static inline void ggml_compute_forward_mul_mat_one_chunk(
-    const struct ggml_compute_params * params,
-    struct ggml_tensor * dst,
-    const enum ggml_type type,
-    const int num_rows_per_vec_dot,
-    const int ir0_start,
-    const int ir0_end,
-    const int ir1_start,
-    const int ir1_end) {
-
-    const struct ggml_tensor * src0 = dst->src[0];
-    const struct ggml_tensor * src1 = dst->src[1];
-
-    GGML_TENSOR_BINARY_OP_LOCALS
-
-    const bool src1_cont = ggml_is_contiguous(src1);
-
-    ggml_vec_dot_t const vec_dot      = type_traits_cpu[type].vec_dot;
-    enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
-
-    // broadcast factors
-    const int r2 = ne12 / ne02;
-    const int r3 = ne13 / ne03;
-
-    //printf("ir0_start = %6lld, ir0_end = %6lld, ir1_start = %6lld, ir1_end = %6lld\n", ir0_start, ir0_end, ir1_start, ir1_end);
-
-    // threads with no work simply yield (not sure if it helps)
-    if (ir0_start >= ir0_end || ir1_start >= ir1_end) {
-        return;
-    }
-
-    const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
-    const size_t row_size = ggml_row_size(vec_dot_type, ne10);
-
-    assert(ne12 % ne02 == 0);
-    assert(ne13 % ne03 == 0);
-
-    // block-tiling attempt
-    const int blck_0 = 16;
-    const int blck_1 = 16;
-
-    const size_t src1_col_stride = src1_cont || src1->type != vec_dot_type ? row_size : nb11;
-
-    // attempt to reduce false-sharing (does not seem to make a difference)
-    // 16 * 2, accounting for mmla kernels
-    float tmp[32];
-
-    int ne12ne1 = (ne12 * ne1);
-    for (int iir1 = ir1_start; iir1 < ir1_end; iir1 += blck_1) {
-        for (int iir0 = ir0_start; iir0 < ir0_end; iir0 += blck_0) {
-            for (int ir1 = iir1; ir1 < iir1 + blck_1 && ir1 < ir1_end; ir1 += num_rows_per_vec_dot) {
-                const int i13 = (ir1 / (ne12ne1));
-                const int i12 = (ir1 - i13 * ne12ne1) / ne1;
-                const int i11 = (ir1 - i13 * ne12ne1 - i12 * ne1);
-
-                // broadcast src0 into src1
-                const int i03 = i13 / r3;
-                const int i02 = i12 / r2;
-
-                const int i1 = i11;
-                const int i2 = i12;
-                const int i3 = i13;
-
-                const char * src0_row = (const char*)src0->data + (0 + i02 * nb02 + i03 * nb03);
-
-                // desc: when src1 is not a contiguous memory block we have to calculate the offset using the strides
-                //       if it is, then we have either copied the data to params->wdata and made it contiguous or we are using
-                //       the original src1 data pointer, so we should index using the indices directly
-                // TODO: this is a bit of a hack, we should probably have a better way to handle this
-                const char * src1_col = (const char*)wdata +
-                    (src1_cont || src1->type != vec_dot_type
-                        ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
-                        : (i11 * nb11 + i12 * nb12 + i13 * nb13));
-                float * dst_col = (float*)((char*)dst->data + (i1 * nb1 + i2 * nb2 + i3 * nb3));
-
-                //for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ++ir0) {
-                //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
-                //}
-                int nb1bynb0 = nb1/nb0;
-       		    int memcpy_size = (MIN(iir0 + blck_0, ir0_end) - iir0) * sizeof(float);
-                if(type==GGML_TYPE_Q8_0 && ne00 == 64)
-                {
-                    int ib;
-                    const int qk = QK8_0;
-                    //const int nb = 2;//ne00>>5; //Assuming qk = 32, n / qk;
-                    const block_q8_0 * restrict y = (const block_q8_0 *)src1_col;
-                    int inc =  sizeof(block_q8_0);
-                    xtfloat *pout = tmp;
-                    int loopcnt = ((iir0 + blck_0) < ir0_end) ? (iir0 + blck_0) : ir0_end;
-                    xthalf * restrict y_d = (xthalf *)y;
-                    ae_int8x8 vec_y0, vec_y1, vec_y2, vec_y3;
-                    ae_int8x8 vec_y4, vec_y5, vec_y6, vec_y7;
-                    ae_valignx2 align_yqs;
-                    xthalf inp2, inp4;
-                    xtfloat inp2_f, inp4_f;
-                    
-                    xthalf_loadip(inp2, y_d, 2);
-                    inp2_f = xthalf_rtor_xtfloat(inp2);
-                    align_yqs = AE_LA128_PP((ae_int8x16 *)y_d);
-                    AE_LA8X8X2_IP(vec_y0, vec_y1, align_yqs, (ae_int8x16 *)y_d);
-                    AE_LA8X8X2_IP(vec_y2, vec_y3, align_yqs, (ae_int8x16 *)y_d);
-                    xthalf_loadip(inp4, y_d, 2);
-                    inp4_f = xthalf_rtor_xtfloat(inp4);
-                    align_yqs = AE_LA128_PP((ae_int8x16 *)y_d);
-                    AE_LA8X8X2_IP(vec_y4, vec_y5, align_yqs, (ae_int8x16 *)y_d);
-                    AE_LA8X8X2_IP(vec_y6, vec_y7, align_yqs, (ae_int8x16 *)y_d);
-                    for (int ir0 = iir0; ir0 < loopcnt; ir0 += num_rows_per_vec_dot) 
-                    {
-                        xtfloat sumf;
-                        const block_q8_0 * restrict x = (const block_q8_0 *)(src0_row + ir0 * nb01);
-                        xthalf *x_d = (xthalf *)x;
-                        ae_int8x8 vec_x0, vec_x1, vec_x2, vec_x3;
-                        ae_int64 acc1, acc2, acc;
-                        ae_valignx2 align_xqs;
-                        xthalf inp1;
-                        xtfloat out1;
-
-                        xthalf_loadip(inp1, x_d, 2);
-                        align_xqs = AE_LA128_PP((ae_int8x16 *)x_d);
-                        AE_LA8X8X2_IP(vec_x0, vec_x1, align_xqs, (ae_int8x16 *)x_d);
-                        AE_LA8X8X2_IP(vec_x2, vec_x3, align_xqs, (ae_int8x16 *)x_d);
-
-                        out1 = MUL_S(xthalf_rtor_xtfloat(inp1), inp2_f);//xthalf_rtor_xtfloat(inp2));
-                        AE_MULZAAAA2Q8(acc1, acc2, vec_x0, vec_y0);
-                        AE_MULAAAA2Q8(acc1, acc2, vec_x1, vec_y1);
-                        AE_MULAAAA2Q8(acc1, acc2, vec_x2, vec_y2);
-                        AE_MULAAAA2Q8(acc1, acc2, vec_x3, vec_y3);
-                        acc = AE_ADD64(acc1, acc2);
-                        xtfloatx2 tmp = ae_int32x2_rtor_xtfloatx2(AE_MOVINT32X2_FROMINT64(acc));
-                        //MADD_S(sumf, AE_MOVXTFLOAT_FROMXTFLOATX2(tmp), out1);
-                        sumf = MUL_S(AE_MOVXTFLOAT_FROMXTFLOATX2(tmp), out1);
-                        xthalf_loadip(inp1, x_d, 2);
-                        align_xqs = AE_LA128_PP((ae_int8x16 *)x_d);
-                        AE_LA8X8X2_IP(vec_x0, vec_x1, align_xqs, (ae_int8x16 *)x_d);
-                        AE_LA8X8X2_IP(vec_x2, vec_x3, align_xqs, (ae_int8x16 *)x_d);
-
-                        out1 = MUL_S(xthalf_rtor_xtfloat(inp1), inp4_f);//xthalf_rtor_xtfloat(inp4));
-                        AE_MULZAAAA2Q8(acc1, acc2, vec_x0, vec_y4);
-                        AE_MULAAAA2Q8(acc1, acc2, vec_x1, vec_y5);
-                        AE_MULAAAA2Q8(acc1, acc2, vec_x2, vec_y6);
-                        AE_MULAAAA2Q8(acc1, acc2, vec_x3, vec_y7);
-                        acc = AE_ADD64(acc1, acc2);
-                        tmp = ae_int32x2_rtor_xtfloatx2(AE_MOVINT32X2_FROMINT64(acc));
-                        MADD_S(sumf, AE_MOVXTFLOAT_FROMXTFLOATX2(tmp), out1);
-                        xtfloat_storexp(sumf, pout, num_rows_per_vec_dot*4);
-                    }
-                }
-                else if(type==GGML_TYPE_Q8_0)
-                {
-                    int ib;
-                    const int qk = QK8_0;
-                    const int nb = ne00>>5; //Assuming qk = 32, n / qk;
-                    const block_q8_0 * restrict y = (const block_q8_0 *)src1_col;
-                    int inc =  sizeof(block_q8_0);
-                    xtfloat *pout = tmp;
-                    for (int ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += num_rows_per_vec_dot)
-                    {
-                        xtfloat sumf = 0;
-                        const block_q8_0 * restrict x = (const block_q8_0 *)(src0_row + ir0 * nb01);
-                        int sumi;
-                        xthalf *x_d = (xthalf *)x;
-                        xthalf *y_d = (xthalf *)y;
-                        ae_int8x8 vec_x0, vec_y0, vec_x1, vec_y1;
-                        ae_int8x8 vec_x2, vec_y2, vec_x3, vec_y3;
-                        ae_int8x8 *x_qs, *y_qs;
-                        ae_int64 acc1, acc2, acc;
-                        ae_valignx2 align_xqs, align_yqs;
-                        xthalf inp1, inp2;
-                        xtfloat out1;
-                        //#pragma nounroll
-                        #pragma ymemory(y_d)
-                        for (ib=0; ib < nb; ib++) {
-                            xthalf_loadip(inp1, x_d, 2);
-                            xthalf_loadip(inp2, y_d, 2);
-                            align_xqs = AE_LA128_PP((ae_int8x16 *)x_d);
-                            align_yqs = AE_LA128_PP((ae_int8x16 *)y_d);
-                            AE_LA8X8X2_IP(vec_x0, vec_x1, align_xqs, (ae_int8x16 *)x_d);
-                            AE_LA8X8X2_IP(vec_y0, vec_y1, align_yqs, (ae_int8x16 *)y_d);
-                            AE_LA8X8X2_IP(vec_x2, vec_x3, align_xqs, (ae_int8x16 *)x_d);
-                            AE_LA8X8X2_IP(vec_y2, vec_y3, align_yqs, (ae_int8x16 *)y_d);
-
-                            out1 = MUL_S(xthalf_rtor_xtfloat(inp1), xthalf_rtor_xtfloat(inp2));
-                            AE_MULZAAAA2Q8(acc1, acc2, vec_x0, vec_y0);
-                            AE_MULAAAA2Q8(acc1, acc2, vec_x1, vec_y1);
-                            AE_MULAAAA2Q8(acc1, acc2, vec_x2, vec_y2);
-                            AE_MULAAAA2Q8(acc1, acc2, vec_x3, vec_y3);
-                            acc = AE_ADD64(acc1, acc2);
-                            xtfloatx2 tmp = ae_int32x2_rtor_xtfloatx2(AE_MOVINT32X2_FROMINT64(acc));
-                            MADD_S(sumf, xtfloatx2_rtor_xtfloat(tmp), out1);
-                        }
-                    xtfloat_storexp(sumf, pout, num_rows_per_vec_dot*4);
-                    }
-                }
-                else
-                {
-                    for (int ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += num_rows_per_vec_dot) {
-                        vec_dot(ne00, &tmp[ir0 - iir0], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
-                    }
-                }
-
-                for (int cn = 0; cn < num_rows_per_vec_dot; ++cn) {
-                    //xa_nn_memcpy(&dst_col[iir0 + cn * nb1bynb0], tmp + (cn * 16), memcpy_size);
-                    memcpy(&dst_col[iir0 + cn * nb1bynb0], tmp + (cn * 16), memcpy_size);
-                }
-            }
-        }
-    }
-}
-#endif
-
-#if defined(HIFI5S_OPT)
-static void ggml_compute_forward_mul_mat(
-        const struct ggml_compute_params * params,
-              struct ggml_tensor * dst) {
-
-    const struct ggml_tensor * src0 = dst->src[0];
-    const struct ggml_tensor * src1 = dst->src[1];
-
-    GGML_TENSOR_BINARY_OP_LOCALS
-
-    const int ith = params->ith;
-    const int nth = params->nth;
-
-    enum ggml_type           const vec_dot_type         = type_traits_cpu[src0->type].vec_dot_type;
-    ggml_from_float_t        const from_float           = type_traits_cpu[vec_dot_type].from_float;
-    int                  const vec_dot_num_rows         = type_traits_cpu[src0->type].nrows;
-
-    GGML_ASSERT(ne0 == ne01);
-    GGML_ASSERT(ne1 == ne11);
-    GGML_ASSERT(ne2 == ne12);
-    GGML_ASSERT(ne3 == ne13);
-
-    // we don't support permuted src0 or src1
-    GGML_ASSERT(nb00 == ggml_type_size(src0->type));
-    GGML_ASSERT(nb10 == ggml_type_size(src1->type));
-
-    // dst cannot be transposed or permuted
-    GGML_ASSERT(nb0 == sizeof(float));
-    GGML_ASSERT(nb0 <= nb1);
-    GGML_ASSERT(nb1 <= nb2);
-    GGML_ASSERT(nb2 <= nb3);
-
-    // nb01 >= nb00 - src0 is not transposed
-    //   compute by src0 rows
-
-    // TODO: extract to "extra_op"
-#if GGML_USE_LLAMAFILE
-    // broadcast factors
-    const int64_t r2 = ne12 / ne02
-    const int64_t r3 = ne13 / ne03;
-
-    const bool src1_cont = ggml_is_contiguous(src1);
-
-    if (src1_cont) {
-        for (int64_t i13 = 0; i13 < ne13; i13++)
-            for (int64_t i12 = 0; i12 < ne12; i12++)
-                if (!llamafile_sgemm(ne01, ne11, ne00/ggml_blck_size(src0->type),
-                                     (const char *)src0->data + i12/r2*nb02 + i13/r3*nb03,
-                                     nb01/ggml_type_size(src0->type),
-                                     (const char *)src1->data + i12*nb12 + i13*nb13,
-                                     nb11/ggml_type_size(src1->type),
-                                     (char *)dst->data + i12*nb2 + i13*nb3,
-                                     nb1/ggml_type_size(dst->type),
-                                     ith, nth,
-                                     src0->type,
-                                     src1->type,
-                                     dst->type))
-                    goto UseGgmlGemm1;
-        return;
-    }
-UseGgmlGemm1:;
-#endif
-
-    if (src1->type != vec_dot_type) {
-        char * wdata = params->wdata;
-
-        const size_t nbw1 = ggml_row_size(vec_dot_type, ne10);
-        const size_t nbw2 = nbw1*ne11;
-        const size_t nbw3 = nbw2*ne12;
-
-        assert(params->wsize >= ne13*nbw3);
-        GGML_ASSERT(src1->type == GGML_TYPE_F32);
-
-        for (int i13 = 0; i13 < ne13; ++i13) {
-            for (int i12 = 0; i12 < ne12; ++i12) {
-                for (int i11 = ith; i11 < ne11; i11 += nth) {
-                    from_float((float *)((char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11),
-                               (void *)               (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1),
-                                ne10);
-                }
-            }
-        }
-    }
-
-    if (ith == 0) {
-        // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
-        atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
-    }
-
-    ggml_barrier(params->threadpool);
-
-#if GGML_USE_LLAMAFILE
-    if (src1->type != vec_dot_type) {
-        const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata
-        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
-
-        for (int64_t i13 = 0; i13 < ne13; i13++)
-            for (int64_t i12 = 0; i12 < ne12; i12++)
-                if (!llamafile_sgemm(ne01, ne11, ne00/ggml_blck_size(src0->type),
-                                     (const char *)src0->data + i12/r2*nb02 + i13/r3*nb03,
-                                     nb01/ggml_type_size(src0->type),
-                                     (const char *)wdata + (i12*ne11 + i13*ne12*ne11)*row_size,
-                                     row_size/ggml_type_size(vec_dot_type),
-                                     (char *)dst->data + i12*nb2 + i13*nb3,
-                                     nb1/ggml_type_size(dst->type),
-                                     ith, nth,
-                                     src0->type,
-                                     vec_dot_type,
-                                     dst->type))
-                    goto UseGgmlGemm2;
-        return;
-    }
-UseGgmlGemm2:;
-#endif
-
-    // This is the size of the first dimension of the result, so we can iterate that way. (see the ASSERT above, these are the same numbers)
-    const int nr0 = ne0;
-
-    // This is the size of the rest of the dimensions of the result
-    const int nr1 = ne1 * ne2 * ne3;
-
-    // Now select a reasonable chunk size.
-    int chunk_size = 16;
-
-    // We need to step up the size if it's small
-    if (nr0 == 1 || nr1 == 1) {
-        chunk_size = 64;
-    }
-
-    // distribute the work across the inner or outer loop based on which one is larger
-    // The number of chunks in the 0/1 dim.
-    // CEIL(nr0/chunk_size)
-    int nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
-    int nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
-
-    // If the chunking is poor for the number of threads on this setup, scrap the whole plan.  Re-chunk it by thread.
-    //   Also, chunking by thread was measured to have perform better on NUMA systems.  See https://github.com/ggerganov/llama.cpp/pull/6915
-    //   In theory, chunking should be just as useful on NUMA and non NUMA systems, but testing disagreed with that.
-    if (nchunk0 * nchunk1 < nth * 4 || ggml_is_numa()) {
-        // distribute the thread work across the inner or outer loop based on which one is larger
-        nchunk0 = nr0 > nr1 ? nth : 1; // parallelize by src0 rows
-        nchunk1 = nr0 > nr1 ? 1 : nth; // parallelize by src1 rows
-    }
-
-    // The number of elements in each chunk
-    const int dr0 = (nr0 + nchunk0 - 1) / nchunk0;
-    const int dr1 = (nr1 + nchunk1 - 1) / nchunk1;
-
-    // The first chunk comes from our thread_id, the rest will get auto-assigned.
-    int current_chunk = ith;
-
-    while (current_chunk < nchunk0 * nchunk1) {
-        const int ith0 = current_chunk % nchunk0;
-        const int ith1 = current_chunk / nchunk0;
-
-        const int ir0_start = dr0 * ith0;
-        const int ir0_end = MIN(ir0_start + dr0, nr0);
-
-        const int ir1_start = dr1 * ith1;
-        const int ir1_end = MIN(ir1_start + dr1, nr1);
-
-        // dot kernels can handle 1 row and col at a time, but mmla kernels can process 2 rows and cols
-        int num_rows_per_vec_dot = vec_dot_num_rows;
-
-#if 0 // num_rows_per_vec_dot = 1, except for ARM. So no need to check for ARM here, just check for the conditions that would cause problems with the mmla kernels. 
-        // these checks are needed to avoid crossing dim1 boundaries
-        // can be optimized, but the logic would become more complicated, so keeping it like this for simplicity
-        if ((nr0 % 2 != 0) || (ne11 % 2 != 0) || ((ir0_end - ir0_start) % 2 != 0) || ((ir1_end - ir1_start) % 2 != 0)) {
-            num_rows_per_vec_dot = 1;
-        }
-#endif
-
-/* add protection for iq and 5s */
-#if defined(HIFI5S_OPT)
-        if(src0->type==GGML_TYPE_Q8_0) //this value is always 1 && num_rows_per_vec_dot == 1)
-            ggml_compute_forward_mul_mat_one_chunk_q8(params, dst, vec_dot_type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
-        else
-#endif
-            ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
-
-        if (nth >= nchunk0 * nchunk1) {
-            break;
-        }
-
-        current_chunk = atomic_fetch_add_explicit(&params->threadpool->current_chunk, 1, memory_order_relaxed);
-    }
-}
-#endif
 
 // ggml_compute_forward_mul_mat_id
 
@@ -8501,12 +9035,6 @@ static void ggml_compute_forward_mul_mat_id(
         const int64_t ir110 = dr1*ith1;
         const int64_t ir111 = MIN(ir110 + dr1, nr1);
 
-        // threads with no work simply yield (not sure if it helps)
-        //if (ir010 >= ir011 || ir110 >= ir111) {
-        //    sched_yield();
-        //    continue;
-        //}
-
         // block-tiling attempt
         const int64_t blck_0 = 16;
         const int64_t blck_1 = 16;
@@ -8538,10 +9066,6 @@ static void ggml_compute_forward_mul_mat_id(
                         : (i11*nb11 + i12*nb12));
 
                     float * dst_col = (float *) ((char *) dst->data + (i1*nb1 + i2*nb2));
-
-                    //for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir011; ++ir0) {
-                    //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
-                    //}
 
                     for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir011; ++ir0) {
                         vec_dot(ne00, &tmp[ir0 - iir0], 0, src0_cur + ir0*nb01, 0, src1_col, 0, 1);
@@ -9335,24 +9859,6 @@ static void ggml_compute_forward_get_rows(
                 GGML_ABORT("fatal error");
             }
     }
-
-    //static bool first = true;
-    //printf("ne0 = %d, ne1 = %d, ne2 = %d\n", dst->ne[0], dst->ne[1], dst->ne[2]);
-    //if (first) {
-    //    first = false;
-    //} else {
-    //    for (int k = 0; k < dst->ne[1]; ++k) {
-    //        for (int j = 0; j < dst->ne[0]/16; ++j) {
-    //            for (int i = 0; i < 16; ++i) {
-    //                printf("%8.4f ", ((float *) dst->data)[k*dst->ne[0] + j*16 + i]);
-    //            }
-    //            printf("\n");
-    //        }
-    //        printf("\n");
-    //    }
-    //    printf("\n");
-    //    exit(0);
-    //}
 }
 
 // ggml_compute_forward_get_rows_back
@@ -9443,24 +9949,6 @@ static void ggml_compute_forward_get_rows_back(
                 GGML_ABORT("fatal error");
             }
     }
-
-    //static bool first = true;
-    //printf("ne0 = %d, ne1 = %d, ne2 = %d\n", dst->ne[0], dst->ne[1], dst->ne[2]);
-    //if (first) {
-    //    first = false;
-    //} else {
-    //    for (int k = 0; k < dst->ne[1]; ++k) {
-    //        for (int j = 0; j < dst->ne[0]/16; ++j) {
-    //            for (int i = 0; i < 16; ++i) {
-    //                printf("%8.4f ", ((float *) dst->data)[k*dst->ne[0] + j*16 + i]);
-    //            }
-    //            printf("\n");
-    //        }
-    //        printf("\n");
-    //    }
-    //    printf("\n");
-    //    exit(0);
-    //}
 }
 
 // ggml_compute_forward_diag
@@ -10495,6 +10983,66 @@ static void ggml_compute_forward_im2col_f32(
     int ofs1 = is_2D ? nb12 : nb11;
 
     GGML_ASSERT(nb10 == sizeof(float));
+
+#if defined(BARE_METAL_TEST) && defined(HIFIIQ_OPT)
+    // HiFi-iQ fast path for the common unit-dilation 2D case (from the LocalVQE baseline). For fixed
+    // (iic, ikh, ikw) the valid iow range is one contiguous interval, so the sweep is a branch-free strided
+    // copy between two zero runs. Bit-exact: every element is copied or zeroed exactly as the general loop.
+    if (is_2D && d0 == 1 && d1 == 1) {
+        float * const wdata = (float *) dst->data;
+        const int64_t KR = KH * KW;
+        // 4-channel blocks (one 256 B D-cache line), column loop inside. Used for s0 != 1 and for dst row
+        // strides that are a multiple of 1 KB (column-at-a-time stores then thrash a few D-cache sets).
+        const bool iq_rows = (s0 != 1) || (((IC * KR * 4) & 1023) == 0);
+        for (int64_t in = 0; in < N; in++) {
+            for (int64_t ioh = 0; ioh < OH; ioh++) {
+                const int64_t iih0 = ioh*s1 - p1;   // + ikh -> source row
+                if (iq_rows &&
+                    lvqe_hifiiq_im2col_rows_f32((const float *)((char *) src1->data + in*ofs0), ofs1,
+                                                (int)IW, (int)IH, (int)IC, (int)KH, (int)KW,
+                                                s0, p0, s1, p1, (int)ioh, (int)OW, ith, nth,
+                                                wdata + (in*OH*OW + ioh*OW)*(IC*KR))) {
+                    continue;
+                }
+                for (int64_t iic = ith; iic < IC; iic += nth) {
+                    const float * src_data = (float *)((char *) src1->data + in*ofs0 + iic*ofs1);
+                    for (int64_t ikh = 0; ikh < KH; ikh++) {
+                        const int64_t iih = iih0 + ikh;
+                        const bool row_ok = (iih >= 0 && iih < IH);
+                        const float * srow = row_ok ? (src_data + iih * IW) : src_data;
+                        for (int64_t ikw = 0; ikw < KW; ikw++) {
+                            const int64_t a = ikw - p0;          // iiw = iow*s0 + a
+                            float * dcol = wdata + (in*OH*OW + ioh*OW)*(IC*KR)
+                                         + iic*KR + ikh*KW + ikw;
+                            if (!row_ok) {
+                                for (int64_t iow = 0; iow < OW; iow++) dcol[iow*(IC*KR)] = 0;
+                                continue;
+                            }
+                            // valid while 0 <= iow*s0 + a < IW; 32-bit interval math (avoids __divdi3)
+                            int32_t lo = 0, hi = (int32_t) OW;
+                            if (a < 0)        lo = ((int32_t)-a + (int32_t)s0 - 1) / (int32_t)s0;
+                            {
+                                const int32_t b = (int32_t)IW - 1 - (int32_t)a;    // iow*s0 <= b
+                                const int32_t hlim = (b < 0) ? -1 : b / (int32_t)s0;
+                                if (hlim + 1 < hi) hi = hlim + 1;
+                            }
+                            if (hi < lo)      hi = lo;
+                            for (int64_t iow = 0; iow < lo; iow++)       dcol[iow*(IC*KR)] = 0;
+                            if (s0 == 1) {
+                                lvqe_hifiiq_im2col_copy_f32(srow + lo + a, dcol + (int64_t)lo*(IC*KR),
+                                                            hi - lo, (int)(IC*KR));
+                            } else {
+                                for (int64_t iow = lo; iow < hi; iow++)  dcol[iow*(IC*KR)] = srow[iow*s0 + a];
+                            }
+                            for (int64_t iow = hi; iow < OW; iow++)      dcol[iow*(IC*KR)] = 0;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+#endif // BARE_METAL_TEST && HIFIIQ_OPT
 
     // im2col: [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
     {
