@@ -389,16 +389,33 @@ void ggml_aligned_free(void * ptr, size_t size);
     
     // HiFi5 native FP16 conversion intrinsics
     static inline float ggml_compute_fp16_to_fp32(ggml_fp16_t h) {
+#if 0
         xthalf xh;
         memcpy(&xh, &h, sizeof(ggml_fp16_t));
         return xthalf_rtor_xtfloat(xh);
+#else
+        ae_int16x4 x0;
+        xthalf xh;
+        memcpy(&xh, &h, sizeof(ggml_fp16_t));
+        return AE_MOVXTFLOAT_FROMXTFLOATX2(CVTSF16_L(AE_MOVXTHALFX4_FROMXTHALF(xh)));
+#endif
     }
     
     static inline ggml_fp16_t ggml_compute_fp32_to_fp16(float f) {
+#if 0
         ggml_fp16_t res;
         xthalf xh = xtfloat_rtor_xthalf((xtfloat)f);
         memcpy(&res, &xh, sizeof(ggml_fp16_t));
         return res;
+#else
+        ae_int32x2 x0;
+        ae_int16x4 t0;
+        ggml_fp16_t res;
+        x0 = AE_L32_I((ae_int32 *)&f, 0);
+        t0 = AE_MOVINT16X4_FROMXTHALFX4(CVTF16S_L(AE_MOVXTFLOATX2_FROMINT32X2(x0)));
+        AE_S16_0_I(t0, (ae_int16 *)&res, 0);
+        return res;
+#endif
     }
 
 #else

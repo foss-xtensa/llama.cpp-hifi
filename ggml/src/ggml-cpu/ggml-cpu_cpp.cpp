@@ -4,6 +4,7 @@
 #include "ggml-cpu-aarch64.h"
 #include "ggml-cpu-traits.h"
 #include "ggml-impl.h"
+#include "hifi/hifi.h"
 
 #include <cctype>
 #include <string>
@@ -42,6 +43,10 @@ std::vector<ggml_backend_buffer_type_t>& ggml_backend_cpu_get_extra_buffers_type
         if (ggml_backend_cpu_aarch64_buffer_type()) {
             bufts.push_back(ggml_backend_cpu_aarch64_buffer_type());
         }
+#endif
+
+#if defined(HIFI_ENABLE_REPACK)
+        bufts.push_back(ggml_backend_hifi_buffer_type());
 #endif
 
         bufts.push_back(NULL);
